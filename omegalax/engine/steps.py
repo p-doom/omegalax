@@ -22,9 +22,15 @@ def _model(graphdef, leaves):
     return nnx.merge(nnx_graphdef, jax.tree.unflatten(treedef, leaves))
 
 
+def _logits(model, hidden_BTD: jax.Array) -> jax.Array:
+    """The RL trainer's rule: the output weight in the compute dtype, float32 accumulation and
+    float32 logits."""
+    weight_DV = model.output_weight().astype(hidden_BTD.dtype)
+    return jnp.einsum("BTD,DV->BTV", hidden_BTD, weight_DV, preferred_element_type=jnp.float32)
+
+
 def _logits_BV(model, hidden_BD: jax.Array) -> jax.Array:
-    logits_BTV = jnp.einsum("BTD,DV->BTV", hidden_BD[:, None], model.output_weight())
-    return logits_BTV[:, 0].astype(jnp.float32)
+    return _logits(model, hidden_BD[:, None])[:, 0]
 
 
 def _pick(logp_XV, tok_X):
@@ -183,6 +189,5 @@ def score(graphdef, state, tokens_BT, pad_id: int):
     """Trainer-forward log-probability of each next token: ``logp_BT[:, t]`` scores ``t + 1``."""
     model = _model(graphdef, state)
     hidden_BTD, _ = model(tokens_BT, 1 * (tokens_BT != pad_id), None, None)
-    logits_BTV = jnp.einsum("BTD,DV->BTV", hidden_BTD, model.output_weight())
-    logp_BTV = jax.nn.log_softmax(logits_BTV.astype(jnp.float32), axis=-1)
+    logp_BTV = jax.nn.log_softmax(_logits(model, hidden_BTD), axis=-1)
     return _pick(logp_BTV[:, :-1], tokens_BT[:, 1:])

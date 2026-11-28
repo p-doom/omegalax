@@ -2,6 +2,7 @@
 
 import collections
 import dataclasses
+import functools
 import logging
 import os
 import time
@@ -24,6 +25,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGe
 
 from omegalax.distributed.mesh import mesh_rules
 from omegalax.engine import Engine, EngineConfig, Request
+from omegalax.engine import steps
 from omegalax.text import api as text_api
 from omegalax.models.qwen3.loader import create_qwen3_from_safetensors
 from omegalax.models.qwen3_5.loader import create_qwen3_5_from_safetensors
@@ -78,6 +80,19 @@ def _smoke_model():
     """Random-init Qwen3 smoke model; the extend kernel needs head_dim % 64 == 0."""
     cfg = dataclasses.replace(text_api.resolve_config("qwen3-smoke"), head_dim=64)
     return text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=1, dp_size=1)[0]
+
+
+@functools.partial(jax.jit, static_argnums=(0, 3))
+def _rl_trainer_logp(graphdef, state, tokens_BT, pad_id):
+    """The RL trainer's logprobs (feat/rl ``token_logprobs``): its forward, then logits from the
+    output weight cast to the compute dtype with float32 accumulation."""
+    model = nnx.merge(graphdef, state)
+    hidden_BTD, _ = model(tokens_BT, 1 * (tokens_BT != pad_id), None, None)
+    weight_DV = model.output_weight().astype(hidden_BTD.dtype)
+    logits_BTV = jnp.einsum(
+        "BTD,DV->BTV", hidden_BTD, weight_DV, preferred_element_type=jnp.float32
+    )
+    return steps._pick(jax.nn.log_softmax(logits_BTV, axis=-1)[:, :-1], tokens_BT[:, 1:])
 
 
 def _engine(model, cfg, mesh=None):
@@ -568,14 +583,16 @@ class SettlementTest(absltest.TestCase):
 
 
 class PeakMemoryTest(absltest.TestCase):
-    """A weight push frees the old inference state before the new one materializes: device
-    memory peaks at what is live before the push (the received params and the old state), not
-    one more inference state on top (9B at TP1 ran out of memory there)."""
+    """The engine keeps every weight matrix in the compute dtype, half the float32 params (a
+    float32 head made it three quarters here), and a weight push frees the old inference state
+    before the new one materializes: device memory peaks at what is live before the push (the
+    received params and the old state), not one more inference state on top (9B at TP1 ran out
+    of memory there)."""
 
     def test_update_weights_peak(self):
         if jax.device_count() != 1:
             self.skipTest("single-device test")
-        # 2 layers and a 1M-token vocabulary: ~8 GB of f32 params, a ~6 GB inference state.
+        # 2 layers and a 1M-token vocabulary: ~8 GB of f32 params, mostly embedding and head.
         cfg = dataclasses.replace(
             text_api.resolve_config("qwen3-smoke"), head_dim=64, emb_dim=1024, vocab_size=1 << 20
         )
@@ -599,6 +616,7 @@ class PeakMemoryTest(absltest.TestCase):
         engine.start()
         del model
         state_bytes = sum(x.nbytes for x in engine._state)
+        param_bytes = sum(s.size * s.dtype.itemsize for s in jax.tree.leaves(specs))
         params = jax.tree.map(lambda s: jnp.full(s.shape, 0.01, s.dtype, device=s.sharding), specs)
         jax.block_until_ready(params)
         device = jax.devices()[0]
@@ -614,6 +632,7 @@ class PeakMemoryTest(absltest.TestCase):
             f"inference state {state_bytes / 2**30:.2f} GiB; live before the push "
             f"{before / 2**30:.2f} GiB; peak {peak / 2**30:.2f} GiB"
         )
+        self.assertLess(state_bytes, 0.55 * param_bytes)
         self.assertLess(peak - before, state_bytes / 2)
 
 
@@ -644,6 +663,39 @@ class Qwen3_5EngineTest(_EngineTest, absltest.TestCase):
     MODEL_ID = "Qwen/Qwen3.5-0.8B"
     HF_CLASS = Qwen3_5ForConditionalGeneration
     load = staticmethod(_qwen3_5_causal_lm)
+
+    def test_score_matches_rl_trainer_on_trained_weights(self):
+        """After a push of float32 weights that bfloat16 cannot hold, as after training, the
+        engine's logprobs equal the RL trainer's (Qwen3.5 only), whose logits multiply the output
+        weight in the compute dtype: a float32 head in the engine is off by mean 3.3e-3, max 1.4e-2
+        here (TOLERANCES.md (7))."""
+        params = nnx.to_pure_dict(nnx.state(self.model))
+        keys = iter(jax.random.split(jax.random.key(4), len(jax.tree.leaves(params))))
+        trained = jax.tree.map(
+            lambda x: x + 0.05 * jnp.std(x) * jax.random.normal(next(keys), x.shape, x.dtype),
+            params,
+        )
+        rng = np.random.default_rng(4)
+        seqs = [self._chat(t) + rng.integers(10, 50000, 64).tolist() for t in PROMPTS]
+        T = max(128, 1 << (max(map(len, seqs)) - 1).bit_length())
+        tokens = np.full((1 << (len(seqs) - 1).bit_length(), T), self.cfg.pad_id, np.int32)
+        for b, t in enumerate(seqs):
+            tokens[b, : len(t)] = t
+        state = jax.tree.map(lambda x: x, nnx.state(self.model))
+        nnx.replace_by_pure_dict(state, trained)
+        want = np.asarray(_rl_trainer_logp(nnx.graphdef(self.model), state, tokens, self.cfg.pad_id))
+        self.engine.update_weights(trained, version=5).result()
+        try:
+            got = self.engine.score(seqs).result()
+        finally:
+            self.engine.update_weights(params, version=0).result()
+        errs = np.concatenate([np.abs(g - want[b, : len(g)]) for b, g in enumerate(got)])
+        print(
+            f"logprob |engine - RL trainer| on trained weights over {errs.size} tokens: "
+            f"mean {errs.mean():.2e} p99 {np.quantile(errs, 0.99):.2e} max {errs.max():.2e}"
+        )
+        self.assertLess(errs.mean(), 5e-4)
+        self.assertLess(errs.max(), 5e-3)
 
 
 class Qwen3_5TP2EngineTest(Qwen3_5EngineTest):
