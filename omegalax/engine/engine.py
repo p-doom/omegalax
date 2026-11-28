@@ -423,6 +423,8 @@ class Engine:
                 cmd[3].set_result(cmd[2])
             elif kind == "score":
                 cmd[2].set_result(self._run_score(cmd[1]))
+            # A handled command holds nothing alive, e.g. pushed params while the engine waits.
+            self._command = cmd = ()
 
     def _set_weights(self, params: dict, version: int) -> None:
         state = jax.tree.map(lambda x: x, self._abstract)
@@ -433,6 +435,11 @@ class Engine:
             raise ValueError("update_weights needs the initial shapes and dtypes.")
         # Params may live on the trainer's mesh; one device_put reshards them onto the engine's.
         leaves = jax.device_put(leaves, [x.sharding for x in abstract])
+        # The old weights go before the new ones materialize, once no queued decode call reads
+        # them: a push then needs the received params plus one inference state, not two.
+        jax.block_until_ready([call.out for call in self._inflight])
+        for x in self._state:
+            x.delete()
         self._state = self._to_inference(leaves)
         self._version = version
 
