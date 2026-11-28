@@ -2,8 +2,39 @@
 
 from __future__ import annotations
 
+import functools
+
 import jax
 import jax.numpy as jnp
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _logits(h_BCD, w_DV, out_sharding):
+    """``h @ w`` with ``w`` cast to h's dtype and float32 accumulation and output: a bfloat16 GEMM where
+    the float32 weight made it a TF32 one at half the rate. The weight gradient is a float32 sum."""
+    return jnp.einsum(
+        "BCD,DV->BCV", h_BCD, w_DV.astype(h_BCD.dtype), out_sharding=out_sharding, preferred_element_type=jnp.float32
+    )
+
+
+def _logits_fwd(h_BCD, w_DV, out_sharding):
+    return _logits(h_BCD, w_DV, out_sharding), (h_BCD, w_DV)
+
+
+def _logits_bwd(out_sharding, residuals, g_BCV):
+    h_BCD, w_DV = residuals
+    g_BCV = g_BCV.astype(h_BCD.dtype)
+    dh_BCD = jnp.einsum(
+        "BCV,DV->BCD", g_BCV, w_DV.astype(h_BCD.dtype), preferred_element_type=jnp.float32,
+        out_sharding=jax.typeof(h_BCD).sharding,
+    ).astype(h_BCD.dtype)
+    dw_DV = jnp.einsum(
+        "BCD,BCV->DV", h_BCD, g_BCV, preferred_element_type=jnp.float32, out_sharding=jax.typeof(w_DV).sharding
+    )
+    return dh_BCD, dw_DV.astype(w_DV.dtype)
+
+
+_logits.defvjp(_logits_fwd, _logits_bwd)
 
 
 def token_logprobs(
@@ -29,9 +60,7 @@ def token_logprobs(
 
     @jax.remat
     def tile(h_BCD, tgt_BC):
-        logits_BCV = jnp.einsum(
-            "BCD,DV->BCV", h_BCD, lm_head_DV, out_sharding=logits_out_sharding
-        ).astype(jnp.float32)
+        logits_BCV = _logits(h_BCD, lm_head_DV, logits_out_sharding)
         # One-hot dot instead of take_along_axis: the vocab axis may be TP-sharded.
         one_hot_BCV = jax.nn.one_hot(tgt_BC, logits_BCV.shape[-1], dtype=jnp.float32)
         lse_BC = jax.nn.logsumexp(logits_BCV, axis=-1)
