@@ -11,11 +11,25 @@ import jax
 import jax.numpy as jnp
 
 
-def _l2norm(x: jax.Array, axis: int = -1, eps: float = 1e-6) -> jax.Array:
-    # float32: in float16 the backward of rsqrt(eps) on zero (padding) rows overflows to inf * 0.
-    x = x.astype(jnp.float32)
-    inv_norm = jax.lax.rsqrt((x * x).sum(axis=axis, keepdims=True) + eps)
-    return x * inv_norm
+@jax.custom_vjp
+def _l2norm(x: jax.Array) -> jax.Array:
+    """``x / sqrt(sum(x^2) + 1e-6)`` over the last axis in x's dtype (the engine's fused decode
+    kernel rounds the same ops). The backward runs in float32: in float16, rsqrt's derivative at a
+    zero (padding) row overflows and inf * 0 turns every gradient below into NaN."""
+    return x * jax.lax.rsqrt((x * x).sum(axis=-1, keepdims=True) + 1e-6)
+
+
+def _l2norm_fwd(x):
+    return _l2norm(x), x
+
+
+def _l2norm_bwd(x, g):
+    x32, g32 = x.astype(jnp.float32), g.astype(jnp.float32)
+    r = jax.lax.rsqrt((x32 * x32).sum(axis=-1, keepdims=True) + 1e-6)
+    return ((r * g32 - x32 * r**3 * (x32 * g32).sum(axis=-1, keepdims=True)).astype(x.dtype),)
+
+
+_l2norm.defvjp(_l2norm_fwd, _l2norm_bwd)
 
 
 def chunk_gated_delta_rule_xla(
@@ -46,8 +60,8 @@ def chunk_gated_delta_rule_xla(
     Internally l2-normalizes q and k. Pads T up to a multiple of ``chunk_size``
     and trims at the end.
     """
-    q_BTHA = _l2norm(q_BTHA, axis=-1)
-    k_BTHA = _l2norm(k_BTHA, axis=-1)
+    q_BTHA = _l2norm(q_BTHA)
+    k_BTHA = _l2norm(k_BTHA)
 
     q_BHTA, k_BHTA, v_BHTU = [
         x.transpose(0, 2, 1, 3).astype(jnp.float32) for x in (q_BTHA, k_BTHA, v_BTHU)
