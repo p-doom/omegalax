@@ -123,11 +123,12 @@ class GradientSumTest(absltest.TestCase):
         trainer = Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
             eps_low=0.2, eps_high=0.28, tokens_per_microbatch=64 * 32, row_tokens=64,
-            logit_tile_tokens=64, pad_id=0, host_optimizer=False, loss_scale=1.0,
+            logit_tile_tokens=64, pad_id=0, host_optimizer=False, loss_scale=1.0, objective="ppo", topk=1, drift_every=0,
         ))
         rng = np.random.default_rng(0)
         a, b = (rng.integers(1, 1000, 64).tolist() for _ in range(2))
-        sample = lambda t: Sample(0, t, 8, [0] * 8 + [1] * 56, list(trainer.logprobs([t])[0]), [0] * 64)
+        sample = lambda t: Sample(0, t, 8, [0] * 8 + [1] * 56, list(trainer.logprobs([t])[0]), [0] * 64,
+                                  heads=[(np.zeros((56, 1), np.int32), np.zeros((56, 1), np.float32))])
         names = [jax.tree_util.keystr(k) for k, _ in jax.tree_util.tree_leaves_with_path(trainer.params)]
 
         def grads(samples):
