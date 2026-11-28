@@ -1,6 +1,7 @@
 """Trainer on an FSDP-2 mesh of forced CPU host devices: no compiles after warmup, the host
-optimizer placement takes the same steps as the device placement, Linear weight gradients are
-float32 sums across devices, and packed rows train like one sample per row."""
+optimizer placement takes the same steps as the device placement, every parameter's gradient (Linear
+kernels through _linear_dot) is a float32 sum within and across devices, and packed rows train like one
+sample per row."""
 
 import dataclasses
 import logging
@@ -101,6 +102,38 @@ class LinearDotTest(absltest.TestCase):
         self.assertGreater(err(dw_bf16), 1e-4)
         dx_ref = np.einsum("btf,df->btd", r64, np.asarray(np.asarray(w, jnp.bfloat16), np.float64))
         np.testing.assert_allclose(np.asarray(dx, np.float64), dx_ref, rtol=1e-2, atol=1e-2)
+
+
+class GradientSumTest(absltest.TestCase):
+    def test_every_parameter_gradient_is_a_float32_sum(self):
+        """Rows of two samples A and B, split unevenly over FSDP-2, give k_A g_A + k_B g_B for every
+        parameter, to float32 rounding: a bfloat16 sum anywhere in a gradient (within a device or
+        across devices) errs by ~1e-3."""
+        with jax.set_mesh(sub_mesh(jax.devices()[:2], 1, 2, 1)):
+            model, cfg = text_api.init_model("qwen3.5-smoke-dense", jax.random.key(0), tp_size=1, fsdp_size=2, dp_size=1)
+        set_attn_backend(model, "xla")
+        trainer = Trainer(model, cfg, TrainConfig(
+            lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
+            eps_low=0.2, eps_high=0.28, tokens_per_microbatch=64 * 32, row_tokens=64,
+            logit_tile_tokens=64, pad_id=0, host_optimizer=False,
+        ))
+        rng = np.random.default_rng(0)
+        a, b = (rng.integers(1, 1000, 64).tolist() for _ in range(2))
+        sample = lambda t: Sample(0, t, 8, [0] * 8 + [1] * 56, list(trainer.logprobs([t])[0]), [0] * 64)
+        names = [jax.tree_util.keystr(k) for k, _ in jax.tree_util.tree_leaves_with_path(trainer.params)]
+
+        def grads(samples):
+            mbs = trainer.microbatches(samples, [1.0] * len(samples))
+            self.assertEqual(len(mbs), 1)
+            with jax.set_mesh(trainer.mesh):
+                acc, _ = trainer._accumulate(trainer.params, trainer._zeros(trainer.params), trainer._put(mbs[0]), np.float32(1.0))
+            return [np.asarray(g, np.float64) for g in jax.tree.leaves(acc)]
+
+        # Rows 0-15 (device 0) hold A, rows 16-31 (device 1) hold 4 A and 12 B.
+        total = grads([sample(a)] * 20 + [sample(b)] * 12)
+        for name, t, ga, gb in zip(names, total, grads([sample(a)]), grads([sample(b)])):
+            ref = 20 * ga + 12 * gb
+            self.assertLess(np.abs(t - ref).max() / np.abs(ref).max(), 1e-5, name)
 
 
 class PackingTest(absltest.TestCase):
