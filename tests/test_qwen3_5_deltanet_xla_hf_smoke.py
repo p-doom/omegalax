@@ -149,7 +149,7 @@ class Qwen3_5DeltaNetXLAHFSmokeTest(absltest.TestCase):
             _copy_hf_weights(hf_module, jax_module)
             jax_out, _ = jax_module(
                 jnp.asarray(hidden_states.numpy(), dtype=jnp.float32),
-                jnp.asarray(attention_mask.numpy(), dtype=jnp.float32),
+                jnp.asarray(attention_mask.numpy(), dtype=jnp.int32),  # segment ids: 1 = token, 0 = padding
             )
 
         _assert_allclose_with_stats(

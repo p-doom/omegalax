@@ -193,6 +193,42 @@ class RLOracleTest(absltest.TestCase):
         for a, b in zip(jax.tree.leaves(states[0][1]), jax.tree.leaves(states[1][1])):
             np.testing.assert_allclose(a, b, rtol=5e-7, atol=1e-6 * float(np.abs(b).max()))
 
+    def test_5_packed_rows_match_one_sample_per_row(self):
+        """The GPU path of packing (Triton attention with k_start, Pallas DeltaNet restarts, bf16): packed
+        rows give one-sample-per-row logprobs bitwise and gradients to float32 summation order."""
+        rng = np.random.default_rng(5)
+        # 640 and 1280 fill whole chunks, so the next segment in their row starts right after a real token.
+        tokens = [rng.integers(10, 50000, L).tolist() for L in (1280, 640, 900, 300, 1000, 450, 2000, 128)]
+        samples = [Sample(0, t, 32, [0] * 32 + [1] * (len(t) - 32), list(lp), [0] * len(t))
+                   for t, lp in zip(tokens, [self.trainer.logprobs([t])[0] for t in tokens])]
+        adv = [1.0, -0.5, 0.8, -1.2, 0.6, -0.9, 0.4, -0.3]
+        packed = self.trainer.microbatches(samples, adv)
+        alone = [self.trainer.microbatches([s], [a])[0] for s, a in zip(samples, adv)]
+        self.assertLess(len(packed), len(alone))
+
+        def grads(mbs):
+            with jax.set_mesh(self.trainer.mesh):
+                acc = self.trainer._zeros(self.trainer.params)
+                for mb in mbs:
+                    acc, _ = self.trainer._accumulate(self.trainer.params, acc, self.trainer._put(mb), np.float32(1e-4))
+            return [np.asarray(g, np.float32) for g in jax.tree.leaves(acc)]
+
+        def max_rel_err(a, b):
+            return max(float(np.abs(x - y).max() / np.abs(y).max()) for x, y in zip(a, b))
+
+        reference = grads(alone)
+        self.assertLess(max_rel_err(grads(packed), reference), 1e-4)
+        # A leak (each row one segment, pads included) moves gradients by ~0.1-1: the check sees it.
+        leaky = []
+        for mb in packed:
+            seg = np.zeros_like(mb["segment_ids"])
+            for r, row in enumerate(mb["segment_ids"]):
+                seg[r, : np.flatnonzero(row)[-1] + 1 if row.any() else 0] = 1
+            leaky.append(dict(mb, segment_ids=seg))
+        self.assertGreater(max_rel_err(grads(leaky), reference), 1e-2)
+        for t, lp in zip(tokens, self.trainer.logprobs(tokens)):
+            np.testing.assert_array_equal(lp, self.trainer.logprobs([t])[0])
+
     def test_4_rejected_group_fails_every_future(self):
         group = lambda: self.engine.generate(Request([1, 2, 3], np.zeros((4, 2), np.uint32), [1] * 4, [1.0] * 4))
         held = [f.result(timeout=60).session for _ in range(2) for f in group()]
