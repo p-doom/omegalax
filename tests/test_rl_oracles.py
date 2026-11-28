@@ -203,7 +203,8 @@ class RLOracleTest(absltest.TestCase):
         rng = np.random.default_rng(5)
         # 640 and 1280 fill whole chunks, so the next segment in their row starts right after a real token.
         tokens = [rng.integers(10, 50000, L).tolist() for L in (1280, 640, 900, 300, 1000, 450, 2000, 128)]
-        samples = [Sample(0, t, 32, [0] * 32 + [1] * (len(t) - 32), list(lp), [0] * len(t))
+        samples = [Sample(0, t, 32, [0] * 32 + [1] * (len(t) - 32), list(lp), [0] * len(t),
+                          heads=[(np.zeros((len(t) - 32, 1), np.int32), np.zeros((len(t) - 32, 1), np.float32))])
                    for t, lp in zip(tokens, [self.trainer.logprobs([t])[0] for t in tokens])]
         adv = [1.0, -0.5, 0.8, -1.2, 0.6, -0.9, 0.4, -0.3]
         packed = self.trainer.microbatches(samples, adv)
