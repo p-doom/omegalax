@@ -156,6 +156,41 @@ def _reorder(x: jax.Array, axis: int, order: np.ndarray) -> jax.Array:
     return x.at[(slice(None),) * axis + (order,)].get(out_sharding=jax.typeof(x).sharding.spec)
 
 
+def _put(x, sharding: NamedSharding) -> jax.Array:
+    """``x`` on ``sharding`` without a host round trip. ``jax.device_put`` goes through the host
+    when no shard of ``x`` has a target shard's exact index, e.g. a replicated trainer array onto
+    a TP-sharded engine on other devices; here each target shard is cut on a device holding its
+    region and copied device to device. A source without such a shard takes ``device_put``."""
+    if not isinstance(x, jax.Array) or x.sharding.device_set == sharding.device_set:
+        return jax.device_put(x, sharding)
+    targets = list(sharding.addressable_devices_indices_map(x.shape).items())
+    sources = [
+        next(((s, r) for s in x.addressable_shards if (r := _within(s.index, i, x.shape))), None)
+        for _, i in targets
+    ]
+    if None in sources:
+        return jax.device_put(x, sharding)
+    shards = []
+    for (device, _), (src, local) in zip(targets, sources):
+        # A one-device array may only be sliced under no mesh or a mesh of its device.
+        with jax.set_mesh(jax.sharding.Mesh(np.array([src.device]), ("d",))):
+            piece = src.data[local]
+        shards.append(jax.device_put(piece, device))
+    return jax.make_array_from_single_device_arrays(x.shape, sharding, shards)
+
+
+def _within(have: tuple, want: tuple, shape: tuple) -> tuple | None:
+    """``want`` relative to ``have`` (tuples of slices into ``shape``), or None if ``have`` does
+    not contain it. A scalar's empty index is contained."""
+    rel = []
+    for h, w, n in zip(have, want, shape):
+        (h0, h1, _), (w0, w1, _) = h.indices(n), w.indices(n)
+        if not h0 <= w0 <= w1 <= h1:
+            return None
+        rel.append(slice(w0 - h0, w1 - h0))
+    return tuple(rel) or (...,)
+
+
 class Engine:
     def __init__(self, model: nnx.Module, cfg: EngineConfig):
         self.cfg = cfg
@@ -432,8 +467,8 @@ class Engine:
         spec = lambda x: (x.shape, x.dtype)
         if list(map(spec, leaves)) != list(map(spec, abstract)):
             raise ValueError("update_weights needs the initial shapes and dtypes.")
-        # Params may live on the trainer's mesh; one device_put reshards them onto the engine's.
-        leaves = jax.device_put(leaves, [x.sharding for x in abstract])
+        # Params may live on other devices (the trainer's); every shard moves device to device.
+        leaves = [_put(x, a.sharding) for x, a in zip(leaves, abstract)]
         # The old weights go before the new ones materialize, once no queued decode call reads
         # them: a push then needs the received params plus one inference state, not two.
         jax.block_until_ready([call.out for call in self._inflight])
