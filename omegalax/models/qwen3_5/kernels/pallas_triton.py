@@ -34,15 +34,10 @@ from jax.experimental.pallas import triton as plt
 import jax.numpy as jnp
 import numpy as np
 
+from .xla_reference import _l2norm
+
 # Value columns per state-pass program: more programs when B * H is small (packed extend).
 _STATE_U_BLOCK = 32
-
-
-def _l2norm(x: jax.Array, axis: int = -1, eps: float = 1e-6) -> jax.Array:
-    # float32: in float16 the backward of rsqrt(eps) on zero (padding) rows overflows to inf * 0.
-    x = x.astype(jnp.float32)
-    inv_norm = jax.lax.rsqrt((x * x).sum(axis=axis, keepdims=True) + eps)
-    return x * inv_norm
 
 
 # --------------------------------------------------------------------------- #
@@ -251,8 +246,8 @@ def chunk_gated_delta_rule_pallas(
     einsums.
     """
     out_dtype = jnp.float32  # match xla_reference's output dtype
-    q_BTHA = _l2norm(q_BTHA, axis=-1)
-    k_BTHA = _l2norm(k_BTHA, axis=-1)
+    q_BTHA = _l2norm(q_BTHA)
+    k_BTHA = _l2norm(k_BTHA)
 
     q_BHTA = q_BTHA.transpose(0, 2, 1, 3).astype(jnp.float32)
     k_BHTA = k_BTHA.transpose(0, 2, 1, 3).astype(jnp.float32)
