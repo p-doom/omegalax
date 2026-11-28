@@ -109,15 +109,16 @@ class _EngineTest:
         cls.tok = AutoTokenizer.from_pretrained(cls.path)
         cls.model = cls.load(cls.path, cls.TP)
         eos = cls.tok.convert_tokens_to_ids("<|im_end|>")
-        pad = cls.tok.convert_tokens_to_ids("<|endoftext|>")
+        end = cls.tok.convert_tokens_to_ids("<|endoftext|>")
         cls.cfg = EngineConfig(
             num_pages=48,
             max_context=4096,
             decode_steps=8,
             decode_buckets=(1, 2, 4),
             extend_buckets=(256, 512, 1024),
-            eos_token_ids=(eos, pad),
-            pad_id=pad,
+            eos_token_ids=(eos, end),
+            # Outside the vocabulary: a sampled <|endoftext|> must stay scoreable.
+            pad_id=cls.model.output_weight().shape[1],
             max_group=4,
             max_sessions=16,
         )
