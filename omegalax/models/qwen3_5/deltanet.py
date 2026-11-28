@@ -49,25 +49,51 @@ def _gated_norm(out_BTHU, z_BTHU, weight_U, eps):
     return gated.astype(out_BTHU.dtype).reshape(B, T, H * U)
 
 
-def _causal_depthwise_conv1d(x_BCT: jax.Array, weight_CK: jax.Array, segment_ids_BT: jax.Array) -> jax.Array:
-    """Depthwise causal conv1d within segments: taps that reach into another segment read zero.
-
-    Args:
-        x_BCT: (B, C, T)
-        weight_CK: (C, K), per-channel kernel
-        segment_ids_BT: (B, T)
-    Returns:
-        (B, C, T)
-    """
-    K = weight_CK.shape[1]
+def _conv_taps(x_BCT: jax.Array, segment_ids_BT: jax.Array, K: int) -> list[jax.Array]:
+    """The K causal taps of x (oldest first); a tap that reaches into another segment reads zero."""
     T = x_BCT.shape[2]
     x_padded = jnp.pad(x_BCT, ((0, 0), (0, 0), (K - 1, 0)))
     seg_padded = jnp.pad(segment_ids_BT, ((0, 0), (K - 1, 0)), constant_values=-1)
+    return [
+        jnp.where((seg_padded[:, k : k + T] == segment_ids_BT)[:, None, :], x_padded[:, :, k : k + T], 0)
+        for k in range(K)
+    ]
+
+
+def _conv(x_BCT: jax.Array, weight_CK: jax.Array, segment_ids_BT: jax.Array) -> jax.Array:
+    weight_CK = weight_CK.astype(x_BCT.dtype)
     result = jnp.zeros_like(x_BCT)
-    for k in range(K):
-        same_B1T = (seg_padded[:, k : k + T] == segment_ids_BT)[:, None, :]
-        result = result + weight_CK[None, :, k : k + 1] * jnp.where(same_B1T, x_padded[:, :, k : k + T], 0)
+    for k, tap_BCT in enumerate(_conv_taps(x_BCT, segment_ids_BT, weight_CK.shape[1])):
+        result = result + weight_CK[None, :, k : k + 1] * tap_BCT
     return result
+
+
+@jax.custom_vjp
+def _causal_depthwise_conv1d(x_BCT: jax.Array, weight_CK: jax.Array, segment_ids_BT: jax.Array) -> jax.Array:
+    """Depthwise causal conv1d within segments, in x's dtype: (B, C, T) x (C, K) -> (B, C, T). The
+    weight gradient is a float32 sum over batch and time (autodiff would sum in x's dtype)."""
+    return _conv(x_BCT, weight_CK, segment_ids_BT)
+
+
+def _conv_fwd(x_BCT, weight_CK, segment_ids_BT):
+    return _conv(x_BCT, weight_CK, segment_ids_BT), (x_BCT, weight_CK, segment_ids_BT)
+
+
+def _conv_bwd(residuals, g_BCT):
+    x_BCT, weight_CK, segment_ids_BT = residuals
+    _, vjp_x = jax.vjp(lambda x: _conv(x, weight_CK, segment_ids_BT), x_BCT)
+    dw_spec = P(*jax.typeof(weight_CK).sharding.spec[:1])
+    dw_CK = jnp.stack(
+        [
+            jnp.einsum("bct,bct->c", g_BCT, tap_BCT, preferred_element_type=jnp.float32, out_sharding=dw_spec)
+            for tap_BCT in _conv_taps(x_BCT, segment_ids_BT, weight_CK.shape[1])
+        ],
+        axis=1,
+    )
+    return vjp_x(g_BCT)[0], dw_CK.astype(weight_CK.dtype), None
+
+
+_causal_depthwise_conv1d.defvjp(_conv_fwd, _conv_bwd)
 
 
 class GatedDeltaNet(nnx.Module):
@@ -170,7 +196,7 @@ class GatedDeltaNet(nnx.Module):
         a_BTH = self.in_proj_a(hidden_BTD, out_sharding=beta_g_shd)
 
         mixed_qkv_BCT = nnx.silu(
-            _causal_depthwise_conv1d(mixed_qkv_BCT, self.conv_weight[...].astype(mixed_qkv_BCT.dtype), segment_ids_BT)
+            _causal_depthwise_conv1d(mixed_qkv_BCT, self.conv_weight[...], segment_ids_BT)
         )
         mixed_qkv_BTC = mixed_qkv_BCT.transpose(0, 2, 1)
         q_BTP, k_BTP, v_BTO = jnp.split(mixed_qkv_BTC, [self.key_dim, self.key_dim * 2], axis=-1)
