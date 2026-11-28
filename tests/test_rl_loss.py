@@ -4,6 +4,7 @@ import dataclasses
 import os
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
+os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
 
 import jax
 import jax.numpy as jnp
@@ -13,6 +14,7 @@ from absl.testing import absltest
 from omegalax.engine.steps import _topk
 from omegalax.rl.loss import policy_loss, score_centering, token_logprobs
 from omegalax.rl.rollout import group_advantages
+from omegalax.rl.weights import sub_mesh
 
 
 class PolicyLossTest(absltest.TestCase):
@@ -122,7 +124,8 @@ class TrainerTest(absltest.TestCase):
         from omegalax.models.sharding_runtime import set_attn_backend
         from omegalax.text import api as text_api
 
-        model, cfg = text_api.init_model("qwen3.5-smoke-dense", jax.random.key(0), tp_size=1, fsdp_size=1, dp_size=1)
+        with jax.set_mesh(sub_mesh(jax.devices()[:1], 1, 1, 1)):
+            model, cfg = text_api.init_model("qwen3.5-smoke-dense", jax.random.key(0), tp_size=1, fsdp_size=1, dp_size=1)
         set_attn_backend(model, "xla")
         trainer = Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.0, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1e9,
@@ -171,7 +174,8 @@ class TrainerTest(absltest.TestCase):
         for objective in ("ppo", "ppo_sc"):
             # float32: bfloat16 DeltaNet conv gradients alone differ by ~2e-3 between separate programs.
             cfg = dataclasses.replace(text_api.resolve_config("qwen3.5-smoke-dense"), dtype=jnp.float32)
-            model, cfg = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=1, dp_size=1)
+            with jax.set_mesh(sub_mesh(jax.devices()[:1], 1, 1, 1)):
+                model, cfg = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=1, dp_size=1)
             set_attn_backend(model, "xla")
             trainer = Trainer(model, cfg, TrainConfig(
                 lr=1e-3, weight_decay=0.0, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1e9,
@@ -192,14 +196,19 @@ class TrainerTest(absltest.TestCase):
 
 
 class EngineTopkTest(absltest.TestCase):
-    def test_blockwise_topk_is_exact(self):
+    def test_blockwise_topk_is_exact_on_vocab_shards(self):
         rng = np.random.default_rng(0)
-        for V, k in ((1000, 32), (4099, 7), (300, 1)):
-            x = jnp.asarray(rng.normal(size=(5, V)) * 3, jnp.float32)
-            ref_v, ref_i = jax.lax.top_k(x, k)
-            got_v, got_i = _topk(x, k, block=16)
-            np.testing.assert_array_equal(got_v, ref_v)
-            np.testing.assert_array_equal(np.sort(got_i, 1), np.sort(ref_i, 1))
+        for tp in (1, 2):
+            mesh = sub_mesh(jax.devices()[:tp], tp, 1, 1)
+            with jax.set_mesh(mesh):
+                for V, k in ((1000, 32), (4098, 7), (300, 1)):
+                    x = np.asarray(rng.normal(size=(5, V)) * 3, np.float32)
+                    ref_v, ref_i = jax.lax.top_k(x, k)
+                    # Vocabulary-sharded like the engine's logits under TP.
+                    x = jax.device_put(x, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "tp")))
+                    got_v, got_i = jax.jit(lambda x: _topk(x, k, block=16))(x)
+                    np.testing.assert_array_equal(got_v, ref_v)
+                    np.testing.assert_array_equal(np.sort(got_i, 1), np.sort(ref_i, 1))
 
 
 if __name__ == "__main__":

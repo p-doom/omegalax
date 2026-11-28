@@ -8,6 +8,8 @@ zeros (the state of an empty prefix); decode rows without work step slot ``TRASH
 import jax
 import jax.numpy as jnp
 from flax import nnx
+from jax.experimental.shard_map import shard_map
+from jax.sharding import PartitionSpec as P
 
 from omegalax.models.kv_cache import LayerCache, PagedBatch
 from omegalax.models.qwen3_5.cache import Cache, LinearCache, LinearDecode, LinearExtend
@@ -47,15 +49,28 @@ def _sample(logits_BV, temp_B, key_B, pos_B, topk: int):
 
 
 def _topk(x_BV, k: int, block: int = 128):
-    """Exact top-k (up to the order of ties): the k blocks with the largest maxima contain it.
-    ``lax.top_k`` over the whole vocabulary costs ~2.3 ms per decode call at B=128 on an H100; this ~0.1 ms."""
-    B, V = x_BV.shape
-    nb = -(-V // block)
-    x_BNC = jnp.pad(x_BV, ((0, 0), (0, nb * block - V)), constant_values=-jnp.inf).reshape(B, nb, block)
-    _, block_Bk = jax.lax.top_k(x_BNC.max(-1), k)
-    cand_BX = jnp.take_along_axis(x_BNC, block_Bk[:, :, None], axis=1).reshape(B, k * block)
-    vals_Bk, j_Bk = jax.lax.top_k(cand_BX, k)
-    return vals_Bk, jnp.take_along_axis(block_Bk, j_Bk // block, axis=1) * block + j_Bk % block
+    """Exact top-k (up to the order of ties) of rows whose vocabulary is split over the "tp" mesh axis: each
+    shard finds its own top k blockwise (the k blocks with the largest maxima contain it), then the k best of
+    the gathered candidates win. ``lax.top_k`` over the whole vocabulary costs ~2.3 ms per decode call at
+    B=128 on an H100; this ~0.1 ms."""
+
+    def shard_topk(x_BV):
+        B, V = x_BV.shape
+        nb = -(-V // block)
+        x_BNC = jnp.pad(x_BV, ((0, 0), (0, nb * block - V)), constant_values=-jnp.inf).reshape(B, nb, block)
+        _, block_Bk = jax.lax.top_k(x_BNC.max(-1), k)
+        cand_BX = jnp.take_along_axis(x_BNC, block_Bk[:, :, None], axis=1).reshape(B, k * block)
+        vals_Bk, j_Bk = jax.lax.top_k(cand_BX, k)
+        ids_Bk = jnp.take_along_axis(block_Bk, j_Bk // block, axis=1) * block + j_Bk % block
+        vals_BX = jax.lax.all_gather(vals_Bk, "tp", axis=1, tiled=True)
+        ids_BX = jax.lax.all_gather(ids_Bk + jax.lax.axis_index("tp") * V, "tp", axis=1, tiled=True)
+        vals_Bk, j_Bk = jax.lax.top_k(vals_BX, k)
+        return vals_Bk, jnp.take_along_axis(ids_BX, j_Bk, axis=1)
+
+    x_BV = jax.sharding.reshard(x_BV, P(None, "tp"))
+    return shard_map(
+        shard_topk, jax.sharding.get_abstract_mesh(), in_specs=P(None, "tp"), out_specs=(P(), P()), check_rep=False
+    )(x_BV)
 
 
 def _forward(model, pools, tokens_BT, paged: PagedBatch, linear):
