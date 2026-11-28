@@ -109,15 +109,16 @@ class _EngineTest:
         cls.tok = AutoTokenizer.from_pretrained(cls.path)
         cls.model = cls.load(cls.path, cls.TP)
         eos = cls.tok.convert_tokens_to_ids("<|im_end|>")
-        pad = cls.tok.convert_tokens_to_ids("<|endoftext|>")
+        end = cls.tok.convert_tokens_to_ids("<|endoftext|>")
         cls.cfg = EngineConfig(
             num_pages=48,
             max_context=4096,
             decode_steps=8,
             decode_buckets=(1, 2, 4),
             extend_buckets=(256, 512, 1024),
-            eos_token_ids=(eos, pad),
-            pad_id=pad,
+            eos_token_ids=(eos, end),
+            # Outside the vocabulary: a sampled <|endoftext|> must stay scoreable.
+            pad_id=cls.model.output_weight().shape[1],
             max_group=4,
             max_sessions=16,
         )
@@ -564,6 +565,56 @@ class SettlementTest(absltest.TestCase):
         self.assertEqual(len(busy.result(timeout=120)), 16)
         self._failed([bad], ValueError)
         self._failed(queued, ValueError)
+
+
+class PeakMemoryTest(absltest.TestCase):
+    """A weight push frees the old inference state before the new one materializes: device
+    memory peaks at what is live before the push (the received params and the old state), not
+    one more inference state on top (9B at TP1 ran out of memory there)."""
+
+    def test_update_weights_peak(self):
+        if jax.device_count() != 1:
+            self.skipTest("single-device test")
+        # 2 layers and a 1M-token vocabulary: ~8 GB of f32 params, a ~6 GB inference state.
+        cfg = dataclasses.replace(
+            text_api.resolve_config("qwen3-smoke"), head_dim=64, emb_dim=1024, vocab_size=1 << 20
+        )
+        model = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=1, dp_size=1)[0]
+        specs = jax.tree.map(
+            lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding),
+            nnx.to_pure_dict(nnx.state(model)),
+        )
+        engine = _engine(
+            model,
+            EngineConfig(
+                num_pages=8,
+                max_context=1024,
+                decode_steps=8,
+                decode_buckets=(1,),
+                extend_buckets=(256,),
+                eos_token_ids=(0,),
+                pad_id=1,
+            ),
+        )
+        engine.start()
+        del model
+        state_bytes = sum(x.nbytes for x in engine._state)
+        params = jax.tree.map(lambda s: jnp.full(s.shape, 0.01, s.dtype, device=s.sharding), specs)
+        jax.block_until_ready(params)
+        device = jax.devices()[0]
+        stats = device.memory_stats()
+        # Lift what is live above every earlier peak (model init, warmup), so the push's shows.
+        ballast = jnp.zeros(stats["peak_bytes_in_use"] - stats["bytes_in_use"] + 2**30, jnp.uint8)
+        ballast.block_until_ready()
+        before = device.memory_stats()["bytes_in_use"]
+        engine.update_weights(params, version=1).result()
+        peak = device.memory_stats()["peak_bytes_in_use"]
+        engine.stop()
+        print(
+            f"inference state {state_bytes / 2**30:.2f} GiB; live before the push "
+            f"{before / 2**30:.2f} GiB; peak {peak / 2**30:.2f} GiB"
+        )
+        self.assertLess(peak - before, state_bytes / 2)
 
 
 @requires_real_weights

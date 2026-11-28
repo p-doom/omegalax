@@ -271,6 +271,11 @@ class TextModel(nnx.Module):
         position_ids_ZBT: jax.Array | None = None,
         cache: Cache | None = None,
     ) -> tuple[jax.Array, jax.Array]:
+        """Without a cache, ``segment_ids_BT`` (0 = padding) separates packed sequences: attention,
+        positions and the DeltaNet conv stay within a segment, and the DeltaNet recurrence restarts
+        where a segment begins -- only at chunk starts, so a segment that follows another one in its
+        row must start at a multiple of ``deltanet.CHUNK_SIZE`` (mid-chunk it would continue the
+        previous segment's state)."""
         cfg = self.cfg
         if cache is not None:
             position_ids_ZBT = cache.positions_BT

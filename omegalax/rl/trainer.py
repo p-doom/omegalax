@@ -270,6 +270,8 @@ class Trainer:
                 used.append(0)
             placed[i] = (r, used[r])
             used[r] += slot
+        # A segment starting mid-chunk would silently continue the previous segment's DeltaNet state.
+        assert all(start % CHUNK_SIZE == 0 for _, start in placed)
         return -(-len(used) // self._rows) * self._rows, placed
 
     def microbatches(self, samples: Sequence[Sample], advantages: Sequence[float]):
