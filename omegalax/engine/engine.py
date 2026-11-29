@@ -149,13 +149,23 @@ def _inference_layout(model: nnx.Module, state: nnx.State, tp: int) -> list:
             orders[(*path, "conv_weight")] = (0, order)
     layout = []
     for path, x in jax.tree_util.tree_leaves_with_path(state):
-        key = tuple(k.key for k in path if isinstance(k, jax.tree_util.DictKey))
+        key = _key(path)
         layout.append((dtypes.get(key, x.dtype), *orders.get(key, (None, None))))
     return layout
 
 
 def _reorder(x: jax.Array, axis: int, order: np.ndarray) -> jax.Array:
     return x.at[(slice(None),) * axis + (order,)].get(out_sharding=jax.typeof(x).sharding.spec)
+
+
+def _key(path) -> tuple:
+    """A state leaf's path as dict keys; the same for a model State and its pure dict."""
+    return tuple(k.key for k in path if isinstance(k, jax.tree_util.DictKey))
+
+
+def _crosses(x, sharding: NamedSharding) -> bool:
+    """Whether ``x`` reaches ``sharding`` device to device from other devices (``_put``)."""
+    return isinstance(x, jax.Array) and x.sharding.device_set != sharding.device_set
 
 
 def _put(x, sharding: NamedSharding, dtype) -> jax.Array:
@@ -239,18 +249,23 @@ class Engine:
             lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), state
         )
         layout = _inference_layout(model, state, tp)
-        # The engine traces under its own mesh, whatever mesh the caller has set, if any.
+        # Each leaf's cast (and channel regroup) is an ahead-of-time executable, one per distinct
+        # leaf type, so a push of any subset of leaves (e.g. LoRA adapters) compiles nothing. The
+        # engine traces under its own mesh, whatever mesh the caller has set, if any.
+        paths = jax.tree_util.tree_flatten_with_path(self._abstract)[0]
+        self._index = {_key(path): i for i, (path, _) in enumerate(paths)}
+        executables = {}
+        self._to_inference = []
         with jax.set_mesh(self._mesh):
-            self._to_inference = (
-                jax.jit(
-                    lambda leaves: [
-                        x.astype(d) if order is None else _reorder(x.astype(d), axis, order)
-                        for x, (d, axis, order) in zip(leaves, layout)
-                    ]
-                )
-                .lower(jax.tree.leaves(self._abstract))
-                .compile()
-            )
+            for (_, a), (d, axis, order) in zip(paths, layout):
+                sig = (a.shape, a.dtype, a.sharding, d, axis, None if order is None else bytes(order))
+                if sig not in executables:
+                    if order is None:
+                        cast = lambda x, d=d: x.astype(d)
+                    else:
+                        cast = lambda x, d=d, axis=axis, order=order: _reorder(x.astype(d), axis, order)
+                    executables[sig] = jax.jit(cast).lower(a).compile()
+                self._to_inference.append(executables[sig])
         # Score runs the trainer forward, which needs the trainer's channel order back.
         self._reordered = [i for i, (_, _, order) in enumerate(layout) if order is not None]
         self._to_trainer_order = jax.jit(
@@ -350,7 +365,7 @@ class Engine:
         return ready.result()
 
     def _warmup(self) -> dict[str, float]:
-        self._state = self._to_inference(self._state)
+        self._state = [cast(x) for cast, x in zip(self._to_inference, self._state)]
         zeros = lambda shape, dtype, spec: jax.jit(
             lambda: jnp.zeros(shape, dtype), out_shardings=NamedSharding(self._mesh, spec)
         )()
@@ -415,13 +430,14 @@ class Engine:
         self._submit(("abort", list(sessions)))
 
     def update_weights(self, params: dict, version: int) -> Future:
-        """Swaps in ``params``, an ``nnx.to_pure_dict`` of the model state (trainer layout) in
-        any sharding, on any devices and in any float dtype, e.g. the trainer's FSDP-sharded
-        float32 params: each piece is cast to the engine's dtype where it lives and copied device
-        to device (``_put``). The engine thread does the copies, so pushes to several engines run
-        at once."""
+        """Swaps in ``params``: an ``nnx.to_pure_dict`` of the model state (trainer layout) or of
+        any part of it, e.g. only the LoRA adapters, in any sharding, on any devices and in any
+        float dtype, e.g. the trainer's FSDP-sharded float32 params. Each piece is cast to the
+        engine's dtype where it lives and copied device to device (``_put``). The engine thread
+        does the copies at its next call boundary, so pushes to several engines run at once.
+        The future resolves to the push's timings and bytes moved."""
         future = Future()
-        self._submit(("weights", params, version, future))
+        self._submit(("weights", params, version, future, time.perf_counter()))
         return future
 
     def score(self, token_lists: Sequence[Sequence[int]]) -> Future:
@@ -490,30 +506,38 @@ class Engine:
                 for sid in cmd[1]:
                     self._abort(self._sessions[sid])
             elif kind == "weights":
-                self._set_weights(cmd[1], cmd[2])
-                cmd[3].set_result(cmd[2])
+                cmd[3].set_result(self._set_weights(cmd[1], cmd[2], cmd[4]))
             elif kind == "score":
                 cmd[2].set_result(self._run_score(cmd[1]))
             # A handled command holds nothing alive, e.g. pushed params while the engine waits.
             self._command = cmd = ()
 
-    def _set_weights(self, params: dict, version: int) -> None:
-        state = jax.tree.map(lambda x: x, self._abstract)
-        nnx.replace_by_pure_dict(state, params)
-        leaves, abstract = jax.tree.leaves(state), jax.tree.leaves(self._abstract)
-        if [x.shape for x in leaves] != [x.shape for x in abstract]:
-            raise ValueError("update_weights needs the initial shapes.")
+    def _set_weights(self, params: dict, version: int, submitted: float) -> dict:
+        t0 = time.perf_counter()
+        abstract = jax.tree.leaves(self._abstract)
+        received, moved = {}, collections.Counter()
         # One leaf at a time, so the source devices hold at most one leaf's pieces in flight.
-        leaves = [
-            jax.block_until_ready(_put(x, a.sharding, a.dtype)) for x, a in zip(leaves, abstract)
-        ]
-        # The old weights go before the new ones materialize, once no queued decode call reads
-        # them: a push then needs the received params plus one inference state, not two.
+        for path, x in jax.tree_util.tree_flatten_with_path(params)[0]:
+            i = self._index.get(_key(path))
+            if i is None or x.shape != abstract[i].shape:
+                raise ValueError(f"{jax.tree_util.keystr(path)}: not a model leaf of this shape")
+            via = "p2p" if _crosses(x, abstract[i].sharding) else "local"
+            moved[f"{via}_bytes"] += x.size * jnp.dtype(abstract[i].dtype).itemsize
+            received[i] = jax.block_until_ready(_put(x, abstract[i].sharding, abstract[i].dtype))
+        t1 = time.perf_counter()
+        # The old leaves go before the new ones materialize, once the decode call in flight, which
+        # reads them, is done: a push then needs the received params plus one inference state.
         jax.block_until_ready([call.out for call in self._inflight])
-        for x in self._state:
-            x.delete()
-        self._state = self._to_inference(leaves)
+        t2 = time.perf_counter()
+        for i, x in received.items():
+            self._state[i].delete()
+            self._state[i] = self._to_inference[i](x)
+        jax.block_until_ready([self._state[i] for i in received])
         self._version = version
+        return dict(
+            version=version, leaves=len(received), queue_s=t0 - submitted, put_s=t1 - t0,
+            wait_s=t2 - t1, cast_s=time.perf_counter() - t2, **moved,
+        )
 
     def _new_session(self, tokens: list[int]) -> _Session:
         s = _Session(
