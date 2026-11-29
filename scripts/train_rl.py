@@ -33,7 +33,8 @@ FLAGS = flags.FLAGS
 flags.DEFINE_string("model_path", None, "HF safetensors directory.", required=True)
 flags.DEFINE_string("data_path", None, "JSONL of {prompt: messages, label}.", required=True)
 flags.DEFINE_string("out_dir", None, "Run directory (metrics.jsonl, config.json).", required=True)
-flags.DEFINE_integer("trainer_devices", None, "Leading devices forming the trainer's FSDP mesh.", required=True)
+flags.DEFINE_integer("trainer_devices", None, "Leading devices forming the trainer's mesh.", required=True)
+flags.DEFINE_integer("trainer_dp", 1, "Data-parallel replicas among the trainer devices; the rest is FSDP.")
 flags.DEFINE_integer("engine_devices", None, "Following devices, split into engines of engine_tp each.", required=True)
 flags.DEFINE_integer("engine_tp", 1, "Tensor-parallel devices per engine.")
 flags.DEFINE_integer("num_steps", None, "Optimizer steps.", required=True)
@@ -119,7 +120,11 @@ def main(argv):
         raise ValueError(f"Longest prompt + max_response = {max_context} exceeds row_tokens={FLAGS.row_tokens}.")
 
     t0 = time.perf_counter()
-    model, cfg = load_causal_lm(FLAGS.model_path, sub_mesh(devices[:nt], 1, nt, 1), getattr(jnp, FLAGS.compute_dtype))
+    if nt % FLAGS.trainer_dp:
+        raise ValueError(f"trainer_dp={FLAGS.trainer_dp} does not divide trainer_devices={nt}.")
+    model, cfg = load_causal_lm(
+        FLAGS.model_path, sub_mesh(devices[:nt], 1, nt // FLAGS.trainer_dp, FLAGS.trainer_dp), getattr(jnp, FLAGS.compute_dtype)
+    )
     trainer = Trainer(
         model,
         cfg,
