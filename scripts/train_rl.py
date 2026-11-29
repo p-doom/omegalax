@@ -24,7 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 from transformers import AutoTokenizer
 
-from omegalax.engine import Engine, EngineConfig
+from omegalax.engine import Engine, EngineConfig, fit_num_pages
 from omegalax.rl import checkpoint, loop
 from omegalax.rl.envs import MathEnv, PythonToolEnv
 from omegalax.rl.rollout import RolloutConfig
@@ -59,7 +59,7 @@ flags.DEFINE_integer("tokens_per_microbatch", 32768, "Tokens per trainer microba
 flags.DEFINE_integer("row_tokens", 8192, "Trainer row length; samples are packed into rows.")
 flags.DEFINE_integer("logit_tile_tokens", 4096, "Positions per float32 logits tile in the trainer.")
 flags.DEFINE_bool("host_optimizer", False, "Keep the float32 master and Adam state in host memory (large models).")
-flags.DEFINE_integer("num_pages", 32768, "KV pages per engine (64 tokens each).")
+flags.DEFINE_float("kv_margin_gb", 1.0, "Device memory each engine leaves free beside its fitted KV pool (fit_num_pages).")
 flags.DEFINE_integer("max_sessions", 256, "Concurrent sessions per engine.")
 flags.DEFINE_integer("decode_steps", 8, "Decode steps per engine device call.")
 flags.DEFINE_list(
@@ -131,10 +131,6 @@ def main(argv):
     max_context = max(len(env.prompt(r)) for r in rows) + FLAGS.max_response
     if max_context > FLAGS.row_tokens:
         raise ValueError(f"Longest prompt + max_response = {max_context} exceeds row_tokens={FLAGS.row_tokens}.")
-    # Every session may hold max_context tokens of KV pages at once.
-    if per_engine * -(-max_context // EngineConfig.page_size) > FLAGS.num_pages:
-        raise ValueError(f"{per_engine} sessions of up to {max_context} tokens per engine need more than "
-                         f"num_pages={FLAGS.num_pages} KV pages.")
 
     t0 = time.perf_counter()
     if nt % FLAGS.trainer_dp:
@@ -157,7 +153,7 @@ def main(argv):
     ckpt = checkpoint.manager(out / "state")
     start = checkpoint.restore(ckpt, trainer) if FLAGS.resume else loop.FRESH
     ecfg = EngineConfig(
-        num_pages=FLAGS.num_pages,
+        num_pages=0,  # each engine's pool is fitted to its devices below
         max_context=max_context,
         decode_steps=FLAGS.decode_steps,
         decode_buckets=tuple(int(x) for x in FLAGS.decode_buckets)
@@ -170,10 +166,18 @@ def main(argv):
     )
     sync = WeightSync(trainer.graphdef, trainer.params)
     params = nnx.to_pure_dict(trainer.params)
+    num_pages = []
     for i in range(ne):
         mesh = sub_mesh(devices[nt + i * tp : nt + (i + 1) * tp], tp, 1, 1)
         replica = engine_replica(params, cfg, mesh)
-        sync.add(Engine(replica, ecfg))
+        # The engine sizes its own pool (one source of truth); every session may hold max_context tokens of
+        # KV pages at once.
+        pages = fit_num_pages(replica, ecfg, margin_bytes=int(FLAGS.kv_margin_gb * 2**30))
+        if per_engine * -(-max_context // EngineConfig.page_size) > pages:
+            raise ValueError(f"{per_engine} sessions of up to {max_context} tokens per engine need more than the "
+                             f"{pages} KV pages that fit engine {i}.")
+        num_pages.append(pages)
+        sync.add(Engine(replica, dataclasses.replace(ecfg, num_pages=pages)))
         del replica
     del params
     engines = sync.engines
@@ -183,7 +187,7 @@ def main(argv):
     # Engines start at version 0; this gives them the trainer's (a resumed run's) and compiles their update.
     sync.push(trainer.params, trainer.version)
     print(json.dumps({"time": time.time(), "load_s": t1 - t0, "engine_warmup_s": time.perf_counter() - t1,
-                      "warmup_buckets_s": warm[0], "version": trainer.version,
+                      "warmup_buckets_s": warm[0], "version": trainer.version, "num_pages": num_pages,
                       "mem/limit_gb": [round(d.memory_stats()["bytes_limit"] / 2**30, 1) for d in devices]}), flush=True)
 
     metrics_file = open(out / "metrics.jsonl", "a")
