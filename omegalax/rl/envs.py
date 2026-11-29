@@ -70,8 +70,10 @@ class PythonToolEnv(MathEnv):
     """Multi-turn math with a Python interpreter (the Miles ``retool_v2`` task) in the Qwen3.5
     tool-call format. A turn with tool calls after its ``</think>`` gets their outputs appended as
     the chat template renders tool messages; a turn without calls ends the episode. Code runs in
-    a bubblewrap sandbox: read-only root, /fast (homes, projects) hidden, no network, address-space
-    limit; it is checked once at construction so a broken sandbox never becomes tool output.
+    a bubblewrap sandbox that mounts only the OS (/usr, /etc and the top-level links into /usr) and
+    this Python's prefixes, read-only, so homes, projects and scratch of any site stay invisible; no
+    network, address-space limit. It is checked once at construction so a broken sandbox never
+    becomes tool output.
     """
 
     def __init__(self, tokenizer, executor: Executor, grade_timeout_s: float, *, thinking: bool, max_turns: int,
@@ -82,10 +84,20 @@ class PythonToolEnv(MathEnv):
         self._seconds, self._queued, self._timeouts = [], [], 0
         self.tool_output_chars = tool_output_chars
         self._procs = asyncio.Semaphore(max_tool_procs)
-        binds = sorted({os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)})
+        # An allowlist, not a blocklist of the site's shared filesystems. /bin, /lib, ... are links
+        # into /usr on merged-/usr systems; the prefixes are bound under their own and real paths
+        # (the interpreter is started by its unresolved path).
+        system = []
+        for p in ("/bin", "/sbin", "/lib", "/lib64"):
+            if os.path.islink(p):
+                system += ["--symlink", os.readlink(p), p]
+            elif os.path.isdir(p):
+                system += ["--ro-bind", p, p]
+        prefixes = {sys.prefix, sys.base_prefix}
+        binds = sorted(prefixes | {os.path.realpath(p) for p in prefixes})
         self._cmd = [
             "prlimit", f"--as={tool_memory_bytes}", "--",
-            "bwrap", "--ro-bind", "/", "/", "--tmpfs", "/fast", "--tmpfs", "/tmp",
+            "bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", *system, "--tmpfs", "/tmp",
             *[a for p in binds for a in ("--ro-bind", p, p)],
             "--proc", "/proc", "--dev", "/dev", "--unshare-all", "--die-with-parent", "--new-session",
             "--chdir", "/tmp", sys.executable, "-I", "-c",
