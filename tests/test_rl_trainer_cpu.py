@@ -1,11 +1,14 @@
 """Trainer on an FSDP-2 mesh of forced CPU host devices: no compiles after warmup, the host
 optimizer placement takes the same steps as the device placement, a power-of-two loss scale is
 undone exactly, every parameter's gradient (Linear kernels through _linear_dot) is a float32 sum
-within and across devices, and packed rows train like one sample per row."""
+within and across devices, packed rows train like one sample per row, a checkpoint resumes bitwise
+and a non-finite step raises."""
 
 import dataclasses
 import logging
 import os
+import tempfile
+from concurrent.futures import Future
 
 os.environ["JAX_PLATFORMS"] = "cpu"
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
@@ -16,11 +19,13 @@ import numpy as np
 from absl.testing import absltest
 from flax import nnx
 from jax.sharding import NamedSharding, PartitionSpec as P
+from pathlib import Path
 
 from omegalax.models.sharding_runtime import set_attn_backend
+from omegalax.rl import checkpoint
 from omegalax.rl.rollout import Sample
 from omegalax.rl.trainer import TrainConfig, Trainer, _linear_dot
-from omegalax.rl.weights import sub_mesh
+from omegalax.rl.weights import WeightSync, _abstract, sub_mesh
 from omegalax.text import api as text_api
 
 
@@ -201,6 +206,74 @@ class PackingTest(absltest.TestCase):
             default = hidden(trainer.params, packed[0]["tokens"], None, seg)
             explicit = hidden(trainer.params, packed[0]["tokens"], None, seg, restarted)
         np.testing.assert_array_equal(np.asarray(default)[seg > 0], np.asarray(explicit)[seg > 0])
+
+
+class CheckpointTest(absltest.TestCase):
+    def _trainer(self):
+        with jax.set_mesh(sub_mesh(jax.devices()[:2], 1, 2, 1)):
+            model, cfg = text_api.init_model("qwen3.5-smoke-dense", jax.random.key(0), tp_size=1, fsdp_size=2, dp_size=1)
+        set_attn_backend(model, "xla")
+        return Trainer(model, cfg, TrainConfig(
+            lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
+            eps_low=0.2, eps_high=0.28, tokens_per_microbatch=256, row_tokens=128,
+            logit_tile_tokens=64, pad_id=0, host_optimizer=False, loss_scale=1.0, objective="ppo", topk=1, drift_every=0,
+        ))
+
+    def _batch(self, seed):
+        rng = np.random.default_rng(seed)
+        samples = [
+            Sample(0, rng.integers(1, 100, L).tolist(), 4, [0] * 4 + [1] * (L - 4), [-1.0] * L, [0] * L,
+                   heads=[(np.zeros((L - 4, 1), np.int32), np.zeros((L - 4, 1), np.float32))])
+            for L in rng.integers(10, 60, 12)
+        ]
+        return samples, list(rng.normal(size=12))
+
+    def test_restored_trainer_continues_bitwise(self):
+        a = self._trainer()
+        a.step(*self._batch(0))
+        saved = jax.device_get((a.master, a.opt_state))
+        with tempfile.TemporaryDirectory() as d:
+            mngr = checkpoint.manager(Path(d))
+            checkpoint.save(mngr, a, {"next_gid": 7})
+            # The next step donates the buffers the asynchronous save copied.
+            a.step(*self._batch(1))
+            mngr.wait_until_finished()
+            b = self._trainer()
+            self.assertEqual(checkpoint.restore(mngr, b), {"next_gid": 7})
+            mngr.close()
+        self.assertEqual(b.version, 1)
+        for x, y in zip(jax.tree.leaves(saved), jax.tree.leaves(jax.device_get((b.master, b.opt_state)))):
+            np.testing.assert_array_equal(x, y)
+        b.step(*self._batch(1))
+        for x, y in zip(jax.tree.leaves(jax.device_get(a.params)), jax.tree.leaves(jax.device_get(b.params))):
+            np.testing.assert_array_equal(x, y)
+
+    def test_nonfinite_gradient_raises(self):
+        samples, advantages = self._batch(0)
+        samples[3] = dataclasses.replace(samples[3], logprobs=[float("nan")] * len(samples[3].tokens))
+        with self.assertRaisesRegex(FloatingPointError, "Non-finite gradient norm"):
+            self._trainer().step(samples, advantages)
+
+
+class WeightSyncTest(absltest.TestCase):
+    def test_push_hands_engines_the_trainer_arrays(self):
+        with jax.set_mesh(sub_mesh(jax.devices()[:2], 1, 2, 1)):
+            model, cfg = text_api.init_model("qwen3.5-smoke-dense", jax.random.key(0), tp_size=1, fsdp_size=2, dp_size=1)
+        graphdef, params = nnx.split(model, nnx.Param)
+        sync = WeightSync(graphdef, params)
+
+        class Recorder:
+            def update_weights(self, params, version):
+                self.params = params
+                f = Future()
+                f.set_result(None)
+                return f
+
+        engine = Recorder()
+        sync.add(engine, _abstract(cfg, sub_mesh(jax.devices()[2:3], 1, 1, 1))[1])
+        sync.push(params, 1)
+        # Placement is the engine's (device to device); pre-placed arrays went through the host.
+        self.assertEqual({x.sharding.mesh for x in jax.tree.leaves(engine.params)}, {sync.mesh})
 
 
 if __name__ == "__main__":

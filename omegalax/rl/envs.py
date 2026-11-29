@@ -7,7 +7,10 @@ import os
 import re
 import subprocess
 import sys
+import time
 from concurrent.futures import Executor
+
+import numpy as np
 
 from omegalax.rl.math_grade import deepscaler_reward, grade_answer_verl
 from omegalax.rl.rollout import Sample
@@ -36,6 +39,10 @@ class MathEnv:
 
     async def step(self, task: dict, turn: list[int], turn_index: int) -> list[int] | None:
         return None
+
+    def stats(self) -> dict[str, float]:
+        """Environment metrics since the previous call."""
+        return {}
 
     async def reward(self, task: dict, sample: Sample) -> float:
         response = self.tokenizer.decode(sample.tokens[sample.prompt_len :], skip_special_tokens=True)
@@ -72,6 +79,7 @@ class PythonToolEnv(MathEnv):
         super().__init__(tokenizer, executor, grade_timeout_s, thinking=thinking)
         self.max_turns = max_turns
         self.tool_timeout_s = tool_timeout_s
+        self._seconds, self._timeouts = [], 0
         self.tool_output_chars = tool_output_chars
         self._procs = asyncio.Semaphore(max_tool_procs)
         binds = sorted({os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)})
@@ -122,8 +130,17 @@ class PythonToolEnv(MathEnv):
             return f"Error: unknown tool '{name}' or missing 'code' parameter."
         return await self.run_python(params["code"])
 
+    def stats(self) -> dict[str, float]:
+        seconds, timeouts = np.asarray(self._seconds), self._timeouts
+        self._seconds, self._timeouts = [], 0
+        if not seconds.size:
+            return {"tool/calls": 0}
+        return {"tool/calls": int(seconds.size), "tool/timeouts": timeouts,
+                "tool/seconds_p50": float(np.median(seconds)), "tool/seconds_p99": float(np.quantile(seconds, 0.99))}
+
     async def run_python(self, code: str) -> str:
         async with self._procs:
+            t0 = time.perf_counter()
             proc = await asyncio.create_subprocess_exec(
                 *self._cmd, code, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
             )
@@ -132,7 +149,10 @@ class PythonToolEnv(MathEnv):
             except TimeoutError:
                 proc.kill()
                 await proc.wait()
+                self._seconds.append(time.perf_counter() - t0)
+                self._timeouts += 1
                 return f"Error: execution timed out after {self.tool_timeout_s:g} s."
+            self._seconds.append(time.perf_counter() - t0)
         text = out.decode(errors="replace")
         if len(text) > self.tool_output_chars:
             text = text[: self.tool_output_chars] + "\n... (output truncated)"

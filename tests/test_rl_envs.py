@@ -120,6 +120,10 @@ class EnvTest(absltest.TestCase):
             tokenize=False, add_generation_prompt=True, enable_thinking=True,
         )
         self.assertEqual(self.tok.decode(s[0].tokens[: s[0].prompt_len]), rendered)
+        stats = env.stats()
+        self.assertEqual((stats["tool/calls"], stats["tool/timeouts"]), (4, 1))
+        self.assertLess(stats["tool/seconds_p50"], 5.0)
+        self.assertEqual(env.stats(), {"tool/calls": 0})
 
     def test_reward_failure_makes_the_sample_missing(self):
         class Broken(MathEnv):
