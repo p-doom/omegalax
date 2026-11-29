@@ -127,6 +127,9 @@ class FeedTest(absltest.TestCase):
         world, metrics = _run(tasks, 6, G, R, eta)
         sizes = [len(groups) for _, groups in world.trained]
         self.assertGreater(max(sizes), G, sizes)
+        # Step 3 (version 2) waits on the four stragglers due together.
+        self.assertGreater(metrics[2]["groups/due_wait_s"], 0.1)
+        self.assertEqual(metrics[0]["groups/due_wait_s"], 0.0)
         self.assertLessEqual(max(sizes), (eta + 1) * G)
         for version, groups in world.trained:
             for gid, oldest in groups:

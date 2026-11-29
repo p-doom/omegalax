@@ -208,7 +208,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
     totals0, t_prev = _engine_totals(engines), time.perf_counter()
     for step in range(first, cfg.num_steps):
         t_wait = time.perf_counter()
-        batch, due_waits = [], 0
+        batch, due_waits, due_wait_s = [], 0, 0.0
         while True:
             while not ready.empty():
                 receive(ready.get_nowait())
@@ -220,8 +220,11 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
             if not take:
                 break
             if take[0] not in done:
-                due_waits += bool(due)
+                t = time.perf_counter()
                 receive(await ready.get())
+                if due:
+                    due_waits += 1
+                    due_wait_s += time.perf_counter() - t
                 continue
             group = consume(take[0])
             if any(s.status == "error" for s in group):
@@ -262,6 +265,8 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
             "groups/finished_ahead": len(done),
             "groups/carried_over": sum(g < newest for g in launched),
             "groups/due_waits": due_waits,
+            # Wall seconds this batch was blocked on due groups only.
+            "groups/due_wait_s": due_wait_s,
             "groups/trained": len(batch),
             "groups/untrained": len(launched),
             "staleness/mean": float(lags.mean()),
