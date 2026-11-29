@@ -32,6 +32,7 @@ from flax import nnx
 from omegalax import export as export_lib
 from omegalax import registry
 from omegalax.distributed.mesh import ensure_mesh, mesh_rules
+from omegalax.trainers import checkpoint_utils
 from omegalax.vlm import api as vlm_api
 
 FLAGS = flags.FLAGS
@@ -199,9 +200,7 @@ def _restore_trained_weights(model, cfg, checkpoint_path: Path):
         )
 
         handler_registry = ocp.handlers.DefaultCheckpointHandlerRegistry()
-        handler_registry.add(
-            "train_state", ocp.args.PyTreeRestore, ocp.handlers.PyTreeCheckpointHandler
-        )
+        checkpoint_utils.register_train_state_handler(handler_registry)
         options = ocp.CheckpointManagerOptions(step_format_fixed_length=6)
         cm = ocp.CheckpointManager(save_dir, options=options, handler_registry=handler_registry)
 

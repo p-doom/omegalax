@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import Any, TypeAlias, cast
 
 import grain
+import jax
 import orbax.checkpoint as ocp
 
 # NOTE: plain `TypeAlias` (not the PEP 695 `type X = ...` statement) so the module
@@ -28,6 +29,27 @@ class ResumeMode(StrEnum):
     NEVER = "never"
     IF_PRESENT = "if_present"
     REQUIRED = "required"
+
+
+def register_train_state_handler(
+    handler_registry: ocp.handlers.DefaultCheckpointHandlerRegistry,
+) -> None:
+    """Orbax's PyTree handler, or under ifrt-sequencer (single-controller JAX over an IFRT proxy)
+    its drop-in whose workers write and read the arrays; orbax's own would pull every byte through
+    this process."""
+    client = jax.devices()[0].client
+    handler: type[ocp.handlers.CheckpointHandler] = ocp.handlers.PyTreeCheckpointHandler
+    if client.runtime_type.startswith("proxy/"):
+        if client.platform_version != "ifrt-sequencer":
+            raise RuntimeError(
+                "no worker-side checkpoint handler for IFRT proxy server "
+                f"{client.platform_version!r}"
+            )
+        from ifrt_sequencer.checkpoint import PyTreeCheckpointHandler
+
+        handler = PyTreeCheckpointHandler
+    handler_registry.add("train_state", ocp.args.PyTreeSave, handler)
+    handler_registry.add("train_state", ocp.args.PyTreeRestore, handler)
 
 
 def register_grain_iterator_handler(
