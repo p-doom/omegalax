@@ -24,7 +24,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGe
 
 from omegalax.distributed.mesh import mesh_rules
 from omegalax.engine import Engine, EngineConfig, Request, fit_num_pages
-from omegalax.engine.engine import _inference_layout, _put
+from omegalax.engine.engine import _inference_layout, _key, _put, _put_many
 from omegalax.text import api as text_api
 from omegalax.models.qwen3.loader import create_qwen3_from_safetensors
 from omegalax.models.qwen3_5.loader import create_qwen3_5_from_safetensors
@@ -666,15 +666,16 @@ class PeakMemoryTest(absltest.TestCase):
         self.assertLess(peak - before, state_bytes / 2)
 
 
-def _nine_b_shaped():
-    """Qwen3.5-9B's widths and vocabulary with 8 of its 32 layers: ~14.6 GB of float32 params."""
+def _nine_b():
+    """Qwen3.5-9B's shapes, all 32 layers (a push's cost scales with its leaf count, not only its
+    bytes): ~36 GB of float32 params."""
     return dataclasses.replace(
         text_api.resolve_config("qwen3.5-smoke-dense"),
         vocab_size=248_320,
         hidden_size=4096,
         intermediate_size=12288,
-        num_hidden_layers=8,
-        layer_types=(("linear_attention",) * 3 + ("full_attention",)) * 2,
+        num_hidden_layers=32,
+        layer_types=(("linear_attention",) * 3 + ("full_attention",)) * 8,
         num_attention_heads=16,
         num_key_value_heads=4,
         head_dim=256,
@@ -719,7 +720,7 @@ class WeightPushTest(absltest.TestCase):
         devices = jax.devices()
         axes = ("tp", "fsdp", "dp")
         trainer = jax.make_mesh((1, 2, 1), axes, devices=devices[:2])
-        cfg = _nine_b_shaped()
+        cfg = _nine_b()
         with jax.set_mesh(trainer):
             model = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=2, dp_size=1)[0]
         params = nnx.to_pure_dict(nnx.state(model))
@@ -784,14 +785,32 @@ class WeightPushTest(absltest.TestCase):
         abstract = engines["tp2"]._abstract
         state = jax.tree.map(lambda x: x, abstract)
         nnx.replace_by_pure_dict(state, params)
+        # Bitwise against the host, for every leaf of the first four layers (both layer kinds)
+        # and outside the layers, in buckets small enough that several close among them.
+        checked = [
+            (x, a)
+            for (path, x), a in zip(
+                jax.tree_util.tree_leaves_with_path(state), jax.tree.leaves(abstract)
+            )
+            if "layers" not in _key(path) or _key(path)[_key(path).index("layers") + 1] < 4
+        ]
         with jax.set_mesh(meshes["tp2"]):
-            for x, a in zip(jax.tree.leaves(state), jax.tree.leaves(abstract)):
+            got = _put_many(
+                [x for x, _ in checked],
+                [a.sharding for _, a in checked],
+                [a.dtype for _, a in checked],
+                64 << 20,
+            )
+            for (x, a), y in zip(checked, got):
                 want = jax.device_put(np.asarray(x).astype(a.dtype), a.sharding)
-                self.assertTrue(bool(jnp.array_equal(_put(x, a.sharding, a.dtype), want)))
+                self.assertTrue(bool(jnp.array_equal(y, want)))
         self.assertLess(tp2, 1.0)
+        # Miles' 9B row, 0.40 s: blocking per leaf (~420 leaves) alone takes ~0.3 s of it.
+        self.assertLess(one, 0.4)
         self.assertLess(both, 1.5 * one)
-        # The largest leaf's bfloat16 pieces for both engines: the embedding and the head, 1 GiB
-        # each per trainer device and engine; a replicated bfloat16 model would be ~7 GiB.
+        # One bucket per engine (at least push_bucket_bytes, at most that plus the largest leaf,
+        # the 2 GB embedding, split over both trainer devices); a replicated bfloat16 model
+        # would be ~9 GiB per trainer device.
         self.assertLess(max(grew), 2.5 * 2**30)
 
     def test_push_while_decoding(self):
@@ -802,7 +821,7 @@ class WeightPushTest(absltest.TestCase):
         devices = jax.devices()
         axes = ("tp", "fsdp", "dp")
         trainer = jax.make_mesh((1, 4, 1), axes, devices=devices[:4])
-        cfg = _nine_b_shaped()
+        cfg = _nine_b()
         with jax.set_mesh(trainer):
             model = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=4, dp_size=1)[0]
         params = nnx.to_pure_dict(nnx.state(model))
