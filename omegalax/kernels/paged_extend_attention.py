@@ -220,7 +220,7 @@ def paged_extend_attention(
 
     return plgpu.kernel(
         entry,
-        out_shape=jax.ShapeDtypeStruct(q_THK.shape, dtype),
+        out_type=jax.ShapeDtypeStruct(q_THK.shape, dtype),
         grid=(H, N),
         grid_names=("heads", "tile"),
         num_threads=3,
