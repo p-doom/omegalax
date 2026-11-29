@@ -346,23 +346,30 @@ def fit_num_pages(model: nnx.Module, cfg: EngineConfig, margin_bytes: int = 1 <<
         raise ValueError(f"No memory statistics on {mesh.devices.flat[0].platform}.")
     free = min(s["bytes_limit"] - s["bytes_in_use"] for s in stats)
     largest = max(shard.data.nbytes for x in leaves for shard in x.addressable_shards)
-    temp = Engine(model, dataclasses.replace(cfg, num_pages=2))._program_temp_bytes()
+    temp = lambda n: Engine(model, dataclasses.replace(cfg, num_pages=n))._program_temp_bytes()
 
     def per_device(num_pages):
         specs = _pool_specs(model, dataclasses.replace(cfg, num_pages=num_pages), tp)
         return sum(np.prod(sh) * jnp.dtype(dt).itemsize for x in specs for sh, dt, _ in x) // tp
 
     page = per_device(2) - per_device(1)
-    rest = free - cfg.push_bucket_bytes - largest - temp - margin_bytes - (per_device(1) - page)
-    pages = int(rest // page)
     need = -(-cfg.max_context // cfg.page_size)
-    if pages < need:
-        raise ValueError(
-            f"{free / 2**30:.1f} GiB free, less {temp / 2**30:.1f} GiB of program temps, a push's "
-            f"staging and the margin, holds {pages} KV pages; one session of "
-            f"max_context={cfg.max_context} needs {need}."
-        )
-    return pages
+
+    def fit(num_pages):
+        t = temp(num_pages)
+        pages = int((free - cfg.push_bucket_bytes - largest - t - margin_bytes - (per_device(1) - page)) // page)
+        if pages < need:
+            raise ValueError(
+                f"{free / 2**30:.1f} GiB free, less {t / 2**30:.1f} GiB of program temps, a push's "
+                f"staging and the margin, holds {pages} KV pages; one session of "
+                f"max_context={cfg.max_context} needs {need}."
+            )
+        return pages
+
+    # The programs' temps grow a little with the pool before they level off: size the pool on a
+    # tiny pool's temps, then again on the temps at that size. Temps do not shrink as the pool
+    # grows, so the second, smaller pool fits.
+    return fit(fit(2))
 
 
 class Engine:
