@@ -2,7 +2,8 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 from jax.sharding import PartitionSpec as P, reshard
-from tokamax import dot_product_attention
+
+from omegalax.attention import segment_causal_attention
 
 from .norms import RMSNorm
 from .rope import apply_rope, generate_pos_embeddings
@@ -101,11 +102,11 @@ class Attention(nnx.Module):
             k_BTGK = apply_rope(k_BTGK, sin_BTK, cos_BTK)
 
             B, T, H, K = q_BTHK.shape
-            attn_BTHK = dot_product_attention(
+            attn_BTHK = segment_causal_attention(
                 q_BTHK,
                 k_BTGK,
                 v_BTGK,
-                is_causal=True,
+                segment_ids_BT,
                 scale=self.scale,
                 implementation=self._attn_backend,
                 q_sharding=self._q_sharding,

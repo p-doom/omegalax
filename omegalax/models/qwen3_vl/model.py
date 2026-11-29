@@ -9,7 +9,8 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 from jax.sharding import PartitionSpec, reshard
-from tokamax import dot_product_attention
+
+from omegalax.attention import segment_causal_attention
 
 from .config import Qwen3VLConfig
 from .vision import VisionModel
@@ -359,7 +360,9 @@ class TextAttention(nnx.Module):
         object.__setattr__(self, "_attn_backend", "mosaic_gpu")
         object.__setattr__(self, "_attn_kind", "text")
 
-    def __call__(self, hidden_BTD: jax.Array, sin_BTK: jax.Array, cos_BTK: jax.Array) -> jax.Array:
+    def __call__(
+        self, hidden_BTD: jax.Array, sin_BTK: jax.Array, cos_BTK: jax.Array, segment_ids_BT: jax.Array
+    ) -> jax.Array:
         B, T, _ = hidden_BTD.shape
         q_proj_BTF = self.q_proj(hidden_BTD, out_sharding=self.shd_cfg.act_btf)
         k_proj_BTF = self.k_proj(hidden_BTD, out_sharding=self.shd_cfg.act_btf)
@@ -388,11 +391,11 @@ class TextAttention(nnx.Module):
 
         # force bfloat16 - tokamax attention only supports fp16/bf16
         attn_in_dtype = q_BTHK.dtype
-        attn_BTHK = dot_product_attention(
+        attn_BTHK = segment_causal_attention(
             q_BTHK.astype(jnp.bfloat16),
             k_BTGK.astype(jnp.bfloat16),
             v_BTGK.astype(jnp.bfloat16),
-            is_causal=True,
+            segment_ids_BT,
             scale=self.scale,
             implementation=self._attn_backend,
             q_sharding=self._q_sharding,
@@ -421,9 +424,11 @@ class TextDecoderLayer(nnx.Module):
 
     @(partial(jax.remat, static_argnums=0) if DECODER_LAYER_REMAT else (lambda f: f))
     def __call__(
-        self, hidden_BTD: jax.Array, sin_BTK: jax.Array, cos_BTK: jax.Array
+        self, hidden_BTD: jax.Array, sin_BTK: jax.Array, cos_BTK: jax.Array, segment_ids_BT: jax.Array
     ) -> tuple[jax.Array, jax.Array]:
-        hidden_BTD = hidden_BTD + self.attn(self.input_layernorm(hidden_BTD), sin_BTK, cos_BTK)
+        hidden_BTD = hidden_BTD + self.attn(
+            self.input_layernorm(hidden_BTD), sin_BTK, cos_BTK, segment_ids_BT
+        )
         if self.is_moe:
             ff_out_BTD, aux_loss = self.mlp(self.post_attention_layernorm(hidden_BTD))
         else:
@@ -547,7 +552,7 @@ class Qwen3VL(nnx.Module):
         hidden_BTD = inputs_embeds_BTD
         aux_losses = []
         for layer_idx, layer in enumerate(self.text.layers):
-            hidden_BTD, aux_loss = layer(hidden_BTD, sin_BTK, cos_BTK)
+            hidden_BTD, aux_loss = layer(hidden_BTD, sin_BTK, cos_BTK, attention_mask_BT)
             aux_losses.append(aux_loss)
             if deepstack_features is not None and layer_idx < len(deepstack_features):
                 hidden_BTD = _deepstack_process(
