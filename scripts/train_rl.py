@@ -12,6 +12,7 @@ import asyncio
 import dataclasses
 import json
 import multiprocessing
+import os
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
@@ -23,7 +24,7 @@ import numpy as np
 from transformers import AutoTokenizer
 
 from omegalax.engine import Engine, EngineConfig
-from omegalax.rl import loop
+from omegalax.rl import checkpoint, loop
 from omegalax.rl.envs import MathEnv, PythonToolEnv
 from omegalax.rl.rollout import RolloutConfig
 from omegalax.rl.trainer import TrainConfig, Trainer
@@ -77,6 +78,8 @@ flags.DEFINE_integer("eval_samples", 1, "Samples per evaluation task.")
 flags.DEFINE_integer("eval_concurrency", 64, "Evaluation samples in flight.")
 flags.DEFINE_integer("dump_every", 50, "Steps between dumps of the trained samples (samples/step_*.jsonl).")
 flags.DEFINE_integer("save_every", 0, "Steps between policy snapshots in inference dtypes (checkpoints/step_*.npz; 0: never).")
+flags.DEFINE_integer("ckpt_every", 0, "Steps between resumable checkpoints (state/: master, optimizer, loop; 0: never).")
+flags.DEFINE_bool("resume", False, "Continue from the latest checkpoint in out_dir/state (it must exist).")
 
 
 def main(argv):
@@ -84,6 +87,13 @@ def main(argv):
     out = Path(FLAGS.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps(FLAGS.flag_values_dict(), indent=1, default=str))
+    compiles = [0]
+
+    def count_compile(event, duration_s, **kwargs):
+        if event == "/jax/core/compile/backend_compile_duration":
+            compiles[0] += 1
+
+    jax.monitoring.register_event_duration_secs_listener(count_compile)
     devices = jax.devices()
     nt, tp = FLAGS.trainer_devices, FLAGS.engine_tp
     if nt + FLAGS.engine_devices > len(devices) or FLAGS.engine_devices % tp:
@@ -133,6 +143,8 @@ def main(argv):
         ),
     )
     del model
+    ckpt = checkpoint.manager(out / "state")
+    start = checkpoint.restore(ckpt, trainer) if FLAGS.resume else loop.FRESH
     ecfg = EngineConfig(
         num_pages=FLAGS.num_pages,
         max_context=max_context,
@@ -156,8 +168,11 @@ def main(argv):
     t1 = time.perf_counter()
     with ThreadPoolExecutor(len(engines)) as pool:
         warm = list(pool.map(lambda e: e.start(), engines))
+    # Engines start at version 0; this gives them the trainer's (a resumed run's) and compiles their update.
+    sync.push(trainer.params, trainer.version)
     print(json.dumps({"time": time.time(), "load_s": t1 - t0, "engine_warmup_s": time.perf_counter() - t1,
-                      "warmup_buckets_s": warm[0]}), flush=True)
+                      "warmup_buckets_s": warm[0], "version": trainer.version,
+                      "mem/limit_gb": [round(d.memory_stats()["bytes_limit"] / 2**30, 1) for d in devices]}), flush=True)
 
     metrics_file = open(out / "metrics.jsonl", "a")
 
@@ -181,7 +196,13 @@ def main(argv):
 
     def log(m):
         if "step" in m:
-            m["mem/peak_gb"] = [round(d.memory_stats()["peak_bytes_in_use"] / 2**30, 1) for d in devices]
+            stats = [d.memory_stats() for d in devices]
+            m["mem/peak_gb"] = [round(x["peak_bytes_in_use"] / 2**30, 1) for x in stats]
+            m["mem/in_use_gb"] = [round(x["bytes_in_use"] / 2**30, 1) for x in stats]
+            m["mem/host_rss_gb"] = round(int(open("/proc/self/statm").read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**30, 1)
+            # Executables built (compiled or loaded from the persistent cache) since the last step.
+            m["jit/compiles"] = compiles[0]
+            compiles[0] = 0
         line = json.dumps({"time": time.time(), **m})
         print(line, flush=True)
         metrics_file.write(line + "\n")
@@ -199,11 +220,15 @@ def main(argv):
         eval_concurrency=FLAGS.eval_concurrency,
         dump_every=FLAGS.dump_every,
         save_every=FLAGS.save_every,
+        ckpt_every=FLAGS.ckpt_every,
     )
     tasks = loop.jsonl_tasks(FLAGS.data_path, FLAGS.seed)
     try:
-        asyncio.run(loop.run(trainer, engines, sync, env, tasks, eval_tasks, lcfg, log, dump, save))
+        asyncio.run(loop.run(trainer, engines, sync, env, tasks, eval_tasks, lcfg, log, dump, save,
+                             lambda state: checkpoint.save(ckpt, trainer, state), start))
     finally:
+        ckpt.wait_until_finished()
+        ckpt.close()
         writer.shutdown()
         for e in engines:
             e.stop()
