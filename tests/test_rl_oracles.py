@@ -62,8 +62,9 @@ class RLOracleTest(absltest.TestCase):
     """Trainer on an FSDP mesh of the first ``TRAINER`` devices, one engine of ``ENGINE_TP`` devices after them."""
 
     MODEL_ID, TRAINER, ENGINE_TP = "Qwen/Qwen3.5-0.8B", 2, 1
-    # The smallest lr (of 1e-5, 2e-5, 5e-5, 1e-4) at which a stale engine fails O2 with margin (test_2).
-    LR = 1e-4
+    # The smallest lr (of 1e-5, 2e-5, 5e-5, 1e-4) at which a stale engine fails O2 with margin and the stepped
+    # policy keeps half its uncertain tokens (test_2); at 5e-5 and 1e-4 two steps collapse it (0.8B and 9B, H100).
+    LR = 1e-5
 
     @classmethod
     def setUpClass(cls):
