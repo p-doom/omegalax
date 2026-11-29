@@ -45,7 +45,7 @@ flags.DEFINE_integer("group_size", 8, "Samples per prompt.")
 flags.DEFINE_integer("max_response", 8192, "Tokens after the prompt (generated and observed).")
 flags.DEFINE_float("temperature", 1.0, "Sampling temperature (no top-p/top-k).")
 flags.DEFINE_integer("rollout_ahead", 1, "Batches generated beyond the one being trained.")
-flags.DEFINE_integer("max_staleness", 4, "Drop groups with a token sampled > this many versions ago.")
+flags.DEFINE_integer("max_staleness", 4, "No trained token older than this many versions (> rollout_ahead); 0: launch-order batches.")
 flags.DEFINE_float("lr", 1e-6, "Constant learning rate.")
 flags.DEFINE_float("weight_decay", 0.1, "AdamW weight decay (matrices only).")
 flags.DEFINE_float("adam_b1", 0.9, "Adam beta1.")
@@ -106,6 +106,8 @@ def main(argv):
     ne = FLAGS.engine_devices // tp
     per_engine = (-(-(FLAGS.rollout_ahead + 1) * FLAGS.groups_per_step // ne) * FLAGS.group_size
                   + -(-FLAGS.eval_concurrency // ne))
+    if 0 < FLAGS.max_staleness <= FLAGS.rollout_ahead:
+        raise ValueError("max_staleness must be 0 (launch-order batches) or exceed rollout_ahead (staleness bound).")
     if FLAGS.eval_samples > FLAGS.group_size:
         raise ValueError("eval_samples must not exceed group_size (the engine's max_group).")
     if FLAGS.eval_concurrency < FLAGS.eval_samples * ne:

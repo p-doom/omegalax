@@ -25,7 +25,7 @@ from omegalax.rl.weights import WeightSync, engine_replica, load_causal_lm, sub_
 from tests.real_weights import requires_real_weights
 
 LOGP_MEAN, LOGP_P99 = 0.03, 0.30
-MAX_STALENESS = 2
+MAX_STALENESS = 3  # > rollout_ahead (2): the bound holds and stragglers carry over
 
 
 class ParityEnv:
@@ -100,9 +100,9 @@ class AsyncInvariantsTest(absltest.TestCase):
         finally:
             engine.stop()
 
-        # Batches take groups in launch order (prompts of very different lengths would finish out of it).
-        launched = [s.group for _, samples in trainer.batches for s in samples[:: cfg_loop.rollout.group_size]]
-        self.assertEqual(launched, sorted(set(launched)))
+        # Prompts of very different lengths finish out of launch order; each group is trained once.
+        trained = [s.group for _, samples in trainer.batches for s in samples[:: cfg_loop.rollout.group_size]]
+        self.assertEqual(len(trained), len(set(trained)))
 
         spanning, single = 0, []
         for train_version, samples in trainer.batches:
