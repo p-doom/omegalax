@@ -323,10 +323,11 @@ def run_sft(
         model_cfg, init_rng, tp_size=tp_size, fsdp_size=fsdp_size, dp_size=dp_size
     )
     startup_log("initialized model")
-    from omegalax.models.sharding_runtime import set_attn_backend
+    from omegalax.models.sharding_runtime import check_text_attn_row_length, set_attn_backend
 
     if text_attn_backend is not None:
         set_attn_backend(model, text_backend=text_attn_backend)
+    check_text_attn_row_length(model, train_cfg.seq_len)
     startup_log(f"set attn backend: text={text_attn_backend}")
     with mesh_rules(mesh):
         optimizer = build_optimizer(model, train_cfg)

@@ -50,6 +50,20 @@ def set_attn_backend(
             object.__setattr__(module, "_attn_backend", text_backend)
 
 
+def check_text_attn_row_length(model: nnx.Module, row_length: int) -> None:
+    """mosaic_gpu tiles segment attention's per-query k_start by 2 * block_q = 128 rows (SM90)."""
+    backends = {
+        m._attn_backend
+        for _, m in nnx.iter_modules(model)
+        if getattr(m, "_attn_kind", None) == "text"
+    }
+    if "mosaic_gpu" in backends and row_length % 128:
+        raise ValueError(
+            "Text attention on mosaic_gpu needs a row length that is a multiple of 128; "
+            f"got seq_len={row_length}."
+        )
+
+
 def batch_partition_spec(shd_cfg: ShardConfig) -> PartitionSpec:
     return P(shd_cfg.act_btd[0], None)
 
