@@ -23,8 +23,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
 
 from omegalax.distributed.mesh import mesh_rules
-from omegalax.engine import Engine, EngineConfig, Request
-from omegalax.engine.engine import _inference_layout, _put
+from omegalax.engine import Engine, EngineConfig, Request, fit_num_pages
+from omegalax.engine.engine import _inference_layout, _key, _put, _put_many
 from omegalax.text import api as text_api
 from omegalax.models.qwen3.loader import create_qwen3_from_safetensors
 from omegalax.models.qwen3_5.loader import create_qwen3_5_from_safetensors
@@ -195,8 +195,8 @@ class _EngineTest:
             self.engine.release(sid)
 
     def test_forked_groups_share_extends(self):
-        """Forked groups submitted while the engine is busy share extends; together they carry
-        more forks than one extend may and more decoding sessions than the largest bucket."""
+        """Forked groups submitted while the engine is busy share one extend, though together they
+        carry more forks than max_group, and decode in more sessions than the largest bucket."""
         rng = np.random.default_rng(3)
         n = self.cfg.max_group - 1
         prompts = [self._chat(text) for text in PROMPTS[:3]]
@@ -204,6 +204,10 @@ class _EngineTest:
         busy = self.engine.generate(
             Request(self._chat(PROMPTS[3]), _keys(rng, 1), [200], [1.0], stop_at_eos=False)
         )
+        # The groups arrive while the busy request decodes, so only their extends are counted.
+        while self.engine.stats["extend_calls"] == 0:
+            time.sleep(0.01)
+        self.engine.stats.clear()
         groups = [
             self.engine.generate(Request(p, _keys(rng, n), [96] * n, [1.0] * n, stop_at_eos=False))
             for p in prompts
@@ -215,7 +219,8 @@ class _EngineTest:
                 seqs[c.session] = prompt + c.tokens
                 scored[c.session] = [(len(prompt) + i, lp) for i, lp in enumerate(c.logprobs)]
         print(dict(self.engine.stats))
-        self.assertLess(self.engine.stats["extend_calls"], 1 + len(groups))
+        # One extend for every group: only tokens and rows split extends (6 forks > max_group 4).
+        self.assertEqual(self.engine.stats["extend_calls"], 1)
         self._assert_logp_close(self._logp_errors(seqs, scored))
         for sid in seqs:
             self.engine.release(sid)
@@ -508,6 +513,9 @@ class OverlapTest(absltest.TestCase):
         tail = K * (stats["decode_rows"] - stats["decode_masked_rows"]) - stats["decode_tokens"]
         self.assertGreaterEqual(pad, 0)
         self.assertGreaterEqual(tail, 0)
+        # Sessions per call split into decoding rows, turns waiting for an extend, and idle.
+        self.assertGreaterEqual(stats["decode_turns"], stats["decode_rows"])
+        self.assertGreaterEqual(stats["decode_sessions"], stats["decode_turns"])
         self.assertLess(errs.mean(), LOGP_MEAN)
         self.assertLess(np.quantile(errs, 0.999), LOGP_P999)
 
@@ -574,10 +582,127 @@ class SettlementTest(absltest.TestCase):
         self._failed(queued, ValueError)
 
 
+class PoolSizingTest(absltest.TestCase):
+    """fit_num_pages gives the KV pool what the weights leave, less a push's staging, the largest
+    program's temp buffers and a margin; the engine then serves and takes a push while decoding.
+    A budget that cannot hold one max_context session raises."""
+
+    def test_pool_fills_the_budget(self):
+        if jax.device_count() != 1 or jax.devices()[0].memory_stats() is None:
+            self.skipTest("single-device test with memory statistics")
+        # DeltaNet layers (whose per-slot state the pool shares memory with), in shapes the GPU
+        # kernels take: head_dim % 64 == 0 (extend), head_k_dim == head_v_dim (fused decode).
+        cfg = dataclasses.replace(
+            text_api.resolve_config("qwen3.5-smoke"),
+            head_dim=64,
+            mrope_section=(4, 2, 2),
+            linear_key_head_dim=32,
+        )
+        model = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=1, dp_size=1)[0]
+        engine_cfg = EngineConfig(
+            num_pages=0,
+            max_context=2048,
+            decode_steps=8,
+            decode_buckets=(4,),
+            extend_buckets=(256,),
+            eos_token_ids=(0,),
+            pad_id=1,
+            max_group=4,
+            max_sessions=8,
+        )
+        stats = jax.devices()[0].memory_stats()
+        free = stats["bytes_limit"] - stats["bytes_in_use"]
+        with self.assertRaises(ValueError):
+            fit_num_pages(model, engine_cfg, margin_bytes=free)
+        # All but ~4 GiB of the free memory goes to the margin, so the pool stays small.
+        margin = free - (4 << 30)
+        pages = fit_num_pages(model, engine_cfg, margin_bytes=margin)
+        engine = _engine(model, dataclasses.replace(engine_cfg, num_pages=pages))
+        engine.start()
+        pools = [x for pair in engine._pools for x in pair]
+        page = sum(x.nbytes for x in pools if x.shape[0] != engine_cfg.max_sessions + 2) / pages
+        used = sum(x.nbytes for x in pools)
+        largest = max(x.nbytes for x in jax.tree.leaves(nnx.state(model)))
+        temp = engine._program_temp_bytes()
+        budget = free - engine_cfg.push_bucket_bytes - largest - temp - margin
+        self.assertLessEqual(used, budget)
+        self.assertGreater(used, budget - page)
+        rng = np.random.default_rng(0)
+        decoding = engine.generate(
+            Request([5, 6, 7], _keys(rng, 2), [64] * 2, [1.0] * 2, stop_at_eos=False)
+        )
+        engine.update_weights(nnx.to_pure_dict(nnx.state(model)), 1).result()
+        self.assertEqual([len(f.result().tokens) for f in decoding], [64, 64])
+        engine.stop()
+
+
+class InPlacePushTest(absltest.TestCase):
+    """A push writes every leaf into its live buffer (donated), bitwise the cast of the pushed
+    params, and no decode call is dispatched while it runs: all leaves change version between
+    the same two decode calls."""
+
+    def test_push_writes_in_place(self):
+        if jax.device_count() != 1:
+            self.skipTest("single-device test")
+        model = _smoke_model()
+        cfg = EngineConfig(
+            num_pages=64,
+            max_context=1024,
+            decode_steps=8,
+            decode_buckets=(4,),
+            extend_buckets=(256,),
+            eos_token_ids=(0,),
+            pad_id=1,
+            max_group=4,
+            max_sessions=8,
+            push_bucket_bytes=1 << 20,
+        )
+        engine = _engine(model, cfg)
+        inside, overlaps = [False], []
+        set_weights, decode_call = engine._set_weights, engine._decode_call
+
+        def set_weights_spy(*args):
+            inside[0] = True
+            try:
+                return set_weights(*args)
+            finally:
+                inside[0] = False
+
+        def decode_call_spy(*args):
+            overlaps.append(inside[0])
+            return decode_call(*args)
+
+        engine._set_weights, engine._decode_call = set_weights_spy, decode_call_spy
+        engine.start()
+        rng = np.random.default_rng(0)
+        prompt = rng.integers(10, 1000, 50).tolist()
+        decoding = engine.generate(
+            Request(prompt, _keys(rng, 4), [600] * 4, [1.0] * 4, stop_at_eos=False)
+        )
+        params = nnx.to_pure_dict(nnx.state(model))
+        for version in (1, 2, 3):
+            old = list(engine._state)
+            buffers = [x.unsafe_buffer_pointer() for x in old]
+            pushed = jax.tree.map(lambda x: x * (1.0 + 0.01 * version), params)
+            engine.update_weights(pushed, version).result()
+            self.assertTrue(all(x.is_deleted() for x in old))
+            self.assertEqual([x.unsafe_buffer_pointer() for x in engine._state], buffers)
+        for f in decoding:
+            f.result()
+        abstract = jax.tree.leaves(engine._abstract)
+        for path, x in jax.tree_util.tree_flatten_with_path(pushed)[0]:
+            i = engine._index[_key(path)]
+            want = engine._to_inference[i](_put(x, abstract[i].sharding, abstract[i].dtype))
+            self.assertTrue(bool(jnp.array_equal(engine._state[i], want)))
+        engine.stop()
+        self.assertGreater(len(overlaps), 0)
+        self.assertFalse(any(overlaps))
+
+
 class PeakMemoryTest(absltest.TestCase):
-    """A weight push frees the old inference state before the new one materializes: device
-    memory peaks at what is live before the push (the received params and the old state), not
-    one more inference state on top (9B at TP1 ran out of memory there)."""
+    """A weight push writes into the live buffers: device memory peaks at what is live before
+    the push (the received params and the state), not one more inference state on top (9B at TP1
+    ran out of memory there)."""
 
     def test_update_weights_peak(self):
         if jax.device_count() != 1:
@@ -624,15 +749,16 @@ class PeakMemoryTest(absltest.TestCase):
         self.assertLess(peak - before, state_bytes / 2)
 
 
-def _nine_b_shaped():
-    """Qwen3.5-9B's widths and vocabulary with 8 of its 32 layers: ~14.6 GB of float32 params."""
+def _nine_b():
+    """Qwen3.5-9B's shapes, all 32 layers (a push's cost scales with its leaf count, not only its
+    bytes): ~36 GB of float32 params."""
     return dataclasses.replace(
         text_api.resolve_config("qwen3.5-smoke-dense"),
         vocab_size=248_320,
         hidden_size=4096,
         intermediate_size=12288,
-        num_hidden_layers=8,
-        layer_types=(("linear_attention",) * 3 + ("full_attention",)) * 2,
+        num_hidden_layers=32,
+        layer_types=(("linear_attention",) * 3 + ("full_attention",)) * 8,
         num_attention_heads=16,
         num_key_value_heads=4,
         head_dim=256,
@@ -677,7 +803,7 @@ class WeightPushTest(absltest.TestCase):
         devices = jax.devices()
         axes = ("tp", "fsdp", "dp")
         trainer = jax.make_mesh((1, 2, 1), axes, devices=devices[:2])
-        cfg = _nine_b_shaped()
+        cfg = _nine_b()
         with jax.set_mesh(trainer):
             model = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=2, dp_size=1)[0]
         params = nnx.to_pure_dict(nnx.state(model))
@@ -706,8 +832,8 @@ class WeightPushTest(absltest.TestCase):
             with jax.set_mesh(trainer):
                 return jax.block_until_ready(jax.tree.map(lambda x: x * 1.0, params))
 
-        def push(names, version):
-            pushed = fresh()
+        def push(names, version, pushed=None):
+            pushed = fresh() if pushed is None else pushed
             t = time.perf_counter()
             futures = [engines[k].update_weights(pushed, version) for k in names]
             for f in futures:
@@ -717,7 +843,19 @@ class WeightPushTest(absltest.TestCase):
 
         push(list(engines), 1)  # compiles every engine's cuts and assemblies
         tp2 = push(["tp2"], 2)
+        # The TP1 engine's device holds the inference state and, during a push, one bucket of
+        # received leaves (at most push_bucket_bytes plus the largest leaf), not a second state.
+        engine_device = devices[2]
+        stats = engine_device.memory_stats()
+        lift = stats["peak_bytes_in_use"] - stats["bytes_in_use"] + 2**30
+        lift = jax.device_put(np.zeros(lift, np.uint8), engine_device)
+        engine_before = engine_device.memory_stats()["bytes_in_use"]
         one = push(["tp1a"], 3)
+        engine_grew = engine_device.memory_stats()["peak_bytes_in_use"] - engine_before
+        del lift
+        largest = max(x.nbytes for x in engines["tp1a"]._state)
+        # The trainer's params exist before a push: only what the push allocates counts.
+        pushed = fresh()
         # Lift what is live on the trainer devices above every earlier peak, so the push's shows.
         ballast, before = [], []
         for device in trainer.devices.flat:
@@ -725,7 +863,7 @@ class WeightPushTest(absltest.TestCase):
             n = stats["peak_bytes_in_use"] - stats["bytes_in_use"] + 2**30
             ballast.append(jax.device_put(np.zeros(n, np.uint8), device))
             before.append(device.memory_stats()["bytes_in_use"])
-        both = push(["tp1a", "tp1b"], 4)
+        both = push(["tp1a", "tp1b"], 4, pushed)
         grew = [
             d.memory_stats()["peak_bytes_in_use"] - b for d, b in zip(trainer.devices.flat, before)
         ]
@@ -740,15 +878,35 @@ class WeightPushTest(absltest.TestCase):
         abstract = engines["tp2"]._abstract
         state = jax.tree.map(lambda x: x, abstract)
         nnx.replace_by_pure_dict(state, params)
+        # Bitwise against the host, for every leaf of the first four layers (both layer kinds)
+        # and outside the layers, in buckets small enough that several close among them.
+        checked = [
+            (x, a)
+            for (path, x), a in zip(
+                jax.tree_util.tree_leaves_with_path(state), jax.tree.leaves(abstract)
+            )
+            if "layers" not in _key(path) or _key(path)[_key(path).index("layers") + 1] < 4
+        ]
         with jax.set_mesh(meshes["tp2"]):
-            for x, a in zip(jax.tree.leaves(state), jax.tree.leaves(abstract)):
+            got = _put_many(
+                [x for x, _ in checked],
+                [a.sharding for _, a in checked],
+                [a.dtype for _, a in checked],
+                64 << 20,
+            )
+            for (x, a), y in zip(checked, got):
                 want = jax.device_put(np.asarray(x).astype(a.dtype), a.sharding)
-                self.assertTrue(bool(jnp.array_equal(_put(x, a.sharding, a.dtype), want)))
+                self.assertTrue(bool(jnp.array_equal(y, want)))
         self.assertLess(tp2, 1.0)
+        # Miles' 9B row, 0.40 s: blocking per leaf (~420 leaves) alone takes ~0.3 s of it.
+        self.assertLess(one, 0.4)
         self.assertLess(both, 1.5 * one)
-        # The largest leaf's bfloat16 pieces for both engines: the embedding and the head, 1 GiB
-        # each per trainer device and engine; a replicated bfloat16 model would be ~7 GiB.
+        # One bucket per engine (at least push_bucket_bytes, at most that plus the largest leaf,
+        # the 2 GB embedding, split over both trainer devices); a replicated bfloat16 model
+        # would be ~9 GiB per trainer device.
         self.assertLess(max(grew), 2.5 * 2**30)
+        print(f"engine device grew {engine_grew / 2**30:.2f} GiB")
+        self.assertLess(engine_grew, 1.5 * (engine_cfg.push_bucket_bytes + largest))
 
     def test_push_while_decoding(self):
         """RL's 9B layout: FSDP shards on four devices, two TP2 engines on the other four that
@@ -758,7 +916,7 @@ class WeightPushTest(absltest.TestCase):
         devices = jax.devices()
         axes = ("tp", "fsdp", "dp")
         trainer = jax.make_mesh((1, 4, 1), axes, devices=devices[:4])
-        cfg = _nine_b_shaped()
+        cfg = _nine_b()
         with jax.set_mesh(trainer):
             model = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=4, dp_size=1)[0]
         params = nnx.to_pure_dict(nnx.state(model))

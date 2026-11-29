@@ -47,6 +47,9 @@ class EngineConfig:
     page_size: int = 64
     extend_rows: int = 128
     spare_work: int = 132
+    # Bytes (in the engine's dtypes) a weight push moves between blocks; one bucket's pieces are
+    # what a push holds on the trainer's devices. 0 blocks after every leaf.
+    push_bucket_bytes: int = 512 << 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -169,66 +172,204 @@ def _crosses(x, sharding: NamedSharding) -> bool:
 
 
 def _put(x, sharding: NamedSharding, dtype) -> jax.Array:
-    """``x`` as ``dtype`` on ``sharding``, device to device. ``jax.device_put`` goes through the
-    host when no shard of ``x`` has a target shard's exact index, e.g. FSDP-sharded or replicated
-    trainer arrays onto TP-sharded engine leaves on other devices. Here each target shard is
-    assembled from pieces: the overlap of every source shard holding part of it, cut and cast on
-    that shard's device and copied to the target device. Where several source shards hold the
-    same part (replicas), the one at the target device's id modulo their count serves it, so
-    pushes to several engines spread over the source devices."""
-    if not isinstance(x, jax.Array):
-        return jax.device_put(np.asarray(x, dtype), sharding)
-    if x.sharding.device_set == sharding.device_set:
-        with jax.set_mesh(x.sharding.mesh):
-            x = x.astype(dtype)
-        return jax.device_put(x, sharding)
-    shards = []
-    for device, index in sharding.addressable_devices_indices_map(x.shape).items():
-        want = tuple(i.indices(n)[:2] for i, n in zip(index, x.shape))
-        parts = {}  # overlap with the target shard -> source shards holding it
-        for s in x.addressable_shards:
-            have = tuple(i.indices(n)[:2] for i, n in zip(s.index, x.shape))
-            part = tuple((max(h0, w0), min(h1, w1)) for (h0, h1), (w0, w1) in zip(have, want))
-            if all(a < b for a, b in part):
-                parts.setdefault(part, []).append((s, have))
-        pieces = []
-        for part, holders in parts.items():
-            s, have = holders[device.id % len(holders)]
-            cut = tuple((a - h0, b - h0) for (a, b), (h0, _) in zip(part, have))
-            with jax.set_mesh(jax.sharding.Mesh(np.array([s.device]), ("d",))):
-                piece = _cut(s.data, cut, jnp.dtype(dtype))
-            offset = tuple(a - w0 for (a, _), (w0, _) in zip(part, want))
-            pieces.append((jax.device_put(piece, device), offset))
-        shape = tuple(b - a for a, b in want)
-        if len(pieces) == 1 and pieces[0][0].shape == shape:
-            shards.append(pieces[0][0])
-            continue
-        with jax.set_mesh(jax.sharding.Mesh(np.array([device]), ("d",))):
-            shards.append(
-                _assemble(tuple(p for p, _ in pieces), shape, tuple(o for _, o in pieces))
-            )
-    return jax.make_array_from_single_device_arrays(x.shape, sharding, shards)
+    """One leaf through ``_put_many``."""
+    return _put_many([x], [sharding], [dtype], 0)[0]
 
 
-def _cut(x: jax.Array, cut: tuple, dtype) -> jax.Array:
-    """``x[cut]`` (pairs of start, stop) as ``dtype``; ``x`` itself if that changes nothing."""
-    if x.dtype == dtype and all((a, b) == (0, n) for (a, b), n in zip(cut, x.shape)):
-        return x
-    return _cut_jit(x, cut, dtype)
-
-
-@functools.partial(jax.jit, static_argnums=(1, 2))
-def _cut_jit(x, cut, dtype):
-    return x[tuple(slice(a, b) for a, b in cut)].astype(dtype)
-
-
-@functools.partial(jax.jit, static_argnums=(1, 2))
-def _assemble(pieces, shape, offsets):
-    """One array of ``shape`` from ``pieces`` placed at ``offsets``, which tile it."""
-    out = jnp.zeros(shape, pieces[0].dtype)
-    for piece, offset in zip(pieces, offsets):
-        out = jax.lax.dynamic_update_slice(out, piece, offset)
+def _put_many(xs: list, shardings: list, dtypes: list, bucket_bytes: int) -> list[jax.Array]:
+    """All of ``_put_buckets`` as one list."""
+    out = [None] * len(xs)
+    for leaves, placed in _put_buckets(xs, shardings, dtypes, bucket_bytes):
+        for i, y in zip(leaves, placed):
+            out[i] = y
     return out
+
+
+def _put_buckets(xs: list, shardings: list, dtypes: list, bucket_bytes: int):
+    """Yields ``(indices, arrays)``: ``xs`` as ``dtypes`` on ``shardings``, device to device.
+    ``jax.device_put`` goes through the host when no shard of an array has a target shard's
+    exact index, e.g. FSDP-sharded or replicated trainer arrays onto TP-sharded engine leaves
+    on other devices. Here each target shard is assembled from pieces: the overlap of every
+    source shard holding part of it, cut and cast on that shard's device and copied to the
+    target device. Where several source shards hold the same part (replicas), the one at the
+    target device's id modulo their count serves it, so pushes to several engines spread over
+    the source devices.
+
+    Leaves go in buckets of at least ``bucket_bytes`` (in the target dtype): per bucket one
+    cut-and-cast program per source device, one batched copy per target device and one assembly
+    program per target device, so dispatch costs per bucket, not per piece. Each bucket
+    completes before it is yielded, so the source devices hold at most one bucket's pieces.
+    Leaves on the target's devices already, or on the host, come one at a time."""
+    bucket, size = [], 0
+    for i, (x, sharding, dtype) in enumerate(zip(xs, shardings, dtypes)):
+        if not isinstance(x, jax.Array):
+            yield [i], [jax.device_put(np.asarray(x, dtype), sharding)]
+        elif x.sharding.device_set == sharding.device_set:
+            with jax.set_mesh(x.sharding.mesh):
+                y = jax.device_put(x.astype(dtype), sharding)
+            yield [i], [y]
+        else:
+            bucket.append(i)
+            size += x.size * jnp.dtype(dtype).itemsize
+            if size >= bucket_bytes:
+                yield bucket, _put_bucket(bucket, xs, shardings, dtypes)
+                bucket, size = [], 0
+    if bucket:
+        yield bucket, _put_bucket(bucket, xs, shardings, dtypes)
+
+
+def _put_bucket(leaves: list[int], xs, shardings, dtypes) -> list[jax.Array]:
+    cuts = collections.defaultdict(list)  # source device -> (array, cut, dtype, piece key)
+    plan = {}  # (leaf, target device) -> (shard shape, [(piece key, offset)])
+    pieces = {}
+    for i in leaves:
+        x, dtype = xs[i], jnp.dtype(dtypes[i])
+        for device, index in shardings[i].addressable_devices_indices_map(x.shape).items():
+            want = tuple(r.indices(n)[:2] for r, n in zip(index, x.shape))
+            parts = {}  # overlap with the target shard -> source shards holding it
+            for s in x.addressable_shards:
+                have = tuple(r.indices(n)[:2] for r, n in zip(s.index, x.shape))
+                part = tuple((max(h0, w0), min(h1, w1)) for (h0, h1), (w0, w1) in zip(have, want))
+                if all(a < b for a, b in part):
+                    parts.setdefault(part, []).append((s, have))
+            entries = []
+            for part, holders in parts.items():
+                s, have = holders[device.id % len(holders)]
+                cut = tuple((a - h0, b - h0) for (a, b), (h0, _) in zip(part, have))
+                key = (i, device.id, part)
+                if s.data.dtype == dtype and all((a, b) == (0, n) for (a, b), n in zip(cut, s.data.shape)):
+                    pieces[key] = s.data
+                else:
+                    cuts[s.device].append((s.data, cut, dtype, key))
+                entries.append((key, tuple(a - w0 for (a, _), (w0, _) in zip(part, want))))
+            plan[(i, device)] = (tuple(b - a for a, b in want), entries)
+    for device, items in cuts.items():
+        # A one-device array may only be computed on under no mesh or a mesh of its device.
+        with jax.set_mesh(jax.sharding.Mesh(np.array([device]), ("d",))):
+            cut = _cut_many(tuple(a for a, *_ in items), tuple((c, d) for _, c, d, _ in items))
+        pieces.update(zip((k for *_, k in items), cut))
+    targets = collections.defaultdict(list)
+    for (i, device), (_, entries) in plan.items():
+        targets[device] += [k for k, _ in entries]
+    for device, keys in targets.items():
+        pieces.update(zip(keys, jax.device_put([pieces[k] for k in keys], device)))
+    shards = {}
+    for device in targets:
+        tiled = [(i, shape, e) for (i, d), (shape, e) in plan.items() if d == device]
+        whole = [t for t in tiled if len(t[2]) == 1 and pieces[t[2][0][0]].shape == t[1]]
+        for i, _, e in whole:
+            shards[(i, device)] = pieces[e[0][0]]
+        tiled = [t for t in tiled if t not in whole]
+        if tiled:
+            with jax.set_mesh(jax.sharding.Mesh(np.array([device]), ("d",))):
+                built = _assemble_many(
+                    tuple(tuple(pieces[k] for k, _ in e) for _, _, e in tiled),
+                    tuple(shape for _, shape, _ in tiled),
+                    tuple(tuple(o for _, o in e) for _, _, e in tiled),
+                )
+            shards.update(zip(((i, device) for i, _, _ in tiled), built))
+    out = []
+    for i in leaves:
+        devices = shardings[i].addressable_devices_indices_map(xs[i].shape)
+        out.append(
+            jax.make_array_from_single_device_arrays(
+                xs[i].shape, shardings[i], [shards[(i, d)] for d in devices]
+            )
+        )
+    return jax.block_until_ready(out)
+
+
+@functools.partial(jax.jit, static_argnums=(1,))
+def _cut_many(xs, cuts):
+    """Each ``x[cut]`` (pairs of start, stop) as its dtype."""
+    return tuple(
+        x[tuple(slice(a, b) for a, b in cut)].astype(dtype) for x, (cut, dtype) in zip(xs, cuts)
+    )
+
+
+@functools.partial(jax.jit, static_argnums=(1, 2))
+def _assemble_many(pieces, shapes, offsets):
+    """For each shard, one array of its shape from its pieces placed at its offsets."""
+    out = []
+    for ps, shape, offs in zip(pieces, shapes, offsets):
+        shard = jnp.zeros(shape, ps[0].dtype)
+        for piece, offset in zip(ps, offs):
+            shard = jax.lax.dynamic_update_slice(shard, piece, offset)
+        out.append(shard)
+    return tuple(out)
+
+
+def _layers(model: nnx.Module):
+    return model.text.layers if isinstance(model, steps.Qwen3_5ForCausalLM) else model.layers
+
+
+def _pool_specs(model: nnx.Module, cfg: EngineConfig, tp: int) -> list:
+    """Per layer, ``(shape, dtype, spec)`` of its pools: two KV page pools, or a DeltaNet conv
+    window and state per session slot. Pools are sharded like the activations they hold: KV and
+    DeltaNet states by head, the conv window by channel (the sharding of in_proj_qkv's output)."""
+    num_slots = cfg.max_sessions + 2
+    specs = []
+    for layer in _layers(model):
+        if hasattr(layer, "attn"):
+            a = layer.attn
+            if a.num_kv_heads % tp:
+                raise ValueError(f"{a.num_kv_heads} KV heads do not split over tp={tp}.")
+            shape = (a.num_kv_heads, cfg.num_pages, cfg.page_size, a.head_dim)
+            page = (shape, jnp.bfloat16, P("tp"))
+            specs.append((page, page))
+        else:
+            d = layer.linear_attn
+            if d.num_k_heads % tp:
+                raise ValueError(f"{d.num_k_heads} DeltaNet key heads do not split over tp={tp}.")
+            conv_shape = (num_slots, d.conv_kernel_size - 1, 2 * d.key_dim + d.value_dim)
+            state_shape = (num_slots, d.num_v_heads, d.head_k_dim, d.head_v_dim)
+            specs.append(
+                (
+                    (conv_shape, jnp.bfloat16, P(None, None, "tp")),
+                    (state_shape, jnp.float32, P(None, "tp")),
+                )
+            )
+    return specs
+
+
+def fit_num_pages(model: nnx.Module, cfg: EngineConfig, margin_bytes: int = 1 << 30) -> int:
+    """KV pages that fill the memory free on the model's devices after its weights, less what
+    serving needs beside the pool: a push's staging (one bucket plus the largest leaf), the temp
+    buffers of the largest decode and extend programs, the DeltaNet session slots and
+    ``margin_bytes``. Raises unless one ``max_context`` session fits. ``cfg.num_pages`` is
+    ignored."""
+    leaves = jax.tree.leaves(nnx.state(model))
+    mesh = leaves[0].sharding.mesh
+    tp = mesh.shape["tp"]
+    stats = [d.memory_stats() for d in mesh.devices.flat]
+    if any(s is None for s in stats):
+        raise ValueError(f"No memory statistics on {mesh.devices.flat[0].platform}.")
+    free = min(s["bytes_limit"] - s["bytes_in_use"] for s in stats)
+    largest = max(shard.data.nbytes for x in leaves for shard in x.addressable_shards)
+    temp = lambda n: Engine(model, dataclasses.replace(cfg, num_pages=n))._program_temp_bytes()
+
+    def per_device(num_pages):
+        specs = _pool_specs(model, dataclasses.replace(cfg, num_pages=num_pages), tp)
+        return sum(np.prod(sh) * jnp.dtype(dt).itemsize for x in specs for sh, dt, _ in x) // tp
+
+    page = per_device(2) - per_device(1)
+    need = -(-cfg.max_context // cfg.page_size)
+
+    def fit(num_pages):
+        t = temp(num_pages)
+        pages = int((free - cfg.push_bucket_bytes - largest - t - margin_bytes - (per_device(1) - page)) // page)
+        if pages < need:
+            raise ValueError(
+                f"{free / 2**30:.1f} GiB free, less {t / 2**30:.1f} GiB of program temps, a push's "
+                f"staging and the margin, holds {pages} KV pages; one session of "
+                f"max_context={cfg.max_context} needs {need}."
+            )
+        return pages
+
+    # The programs' temps grow a little with the pool before they level off: size the pool on a
+    # tiny pool's temps, then again on the temps at that size. Temps do not shrink as the pool
+    # grows, so the second, smaller pool fits.
+    return fit(fit(2))
 
 
 class Engine:
@@ -255,7 +396,7 @@ class Engine:
         paths = jax.tree_util.tree_flatten_with_path(self._abstract)[0]
         self._index = {_key(path): i for i, (path, _) in enumerate(paths)}
         executables = {}
-        self._to_inference = []
+        self._to_inference, self._write = [], []
         with jax.set_mesh(self._mesh):
             for (_, a), (d, axis, order) in zip(paths, layout):
                 sig = (a.shape, a.dtype, a.sharding, d, axis, None if order is None else bytes(order))
@@ -264,8 +405,16 @@ class Engine:
                         cast = lambda x, d=d: x.astype(d)
                     else:
                         cast = lambda x, d=d, axis=axis, order=order: _reorder(x.astype(d), axis, order)
-                    executables[sig] = jax.jit(cast).lower(a).compile()
-                self._to_inference.append(executables[sig])
+                    to_inference = jax.jit(cast).lower(a).compile()
+                    # A push writes the cast leaf into the old one's buffer (donated), in place.
+                    # keep_unused: jit prunes the unused `old`, which would then be neither donated
+                    # nor aliased, and every push would allocate a second copy of the weights.
+                    write = jax.jit(
+                        lambda old, x, cast=cast: cast(x), donate_argnums=0, keep_unused=True
+                    )
+                    executables[sig] = to_inference, write.lower(to_inference.out_info, a).compile()
+                self._to_inference.append(executables[sig][0])
+                self._write.append(executables[sig][1])
         # Score runs the trainer forward, which needs the trainer's channel order back.
         self._reordered = [i for i, (_, _, order) in enumerate(layout) if order is not None]
         self._to_trainer_order = jax.jit(
@@ -276,37 +425,15 @@ class Engine:
         )
         self._state = jax.tree.leaves(state)
         graphdef = (graphdef, jax.tree.structure(state))
-        layers = model.text.layers if isinstance(model, steps.Qwen3_5ForCausalLM) else model.layers
+        layers = _layers(model)
         num_slots = cfg.max_sessions + 2
-        # Pools are sharded like the activations they hold: KV and DeltaNet states by head, the
-        # conv window by channel (the sharding of in_proj_qkv's output).
-        self._pool_specs = []
-        for layer in layers:
-            if hasattr(layer, "attn"):
-                a = layer.attn
-                if a.num_kv_heads % tp:
-                    raise ValueError(f"{a.num_kv_heads} KV heads do not split over tp={tp}.")
-                page = ((a.num_kv_heads, cfg.num_pages, S, a.head_dim), jnp.bfloat16, P("tp"))
-                self._pool_specs.append((page, page))
-            else:
-                d = layer.linear_attn
-                if d.num_k_heads % tp:
-                    raise ValueError(
-                        f"{d.num_k_heads} DeltaNet key heads do not split over tp={tp}."
-                    )
-                self._conv_k = d.conv_kernel_size
-                conv_shape = (num_slots, d.conv_kernel_size - 1, 2 * d.key_dim + d.value_dim)
-                state_shape = (num_slots, d.num_v_heads, d.head_k_dim, d.head_v_dim)
-                self._pool_specs.append(
-                    (
-                        (conv_shape, jnp.bfloat16, P(None, None, "tp")),
-                        (state_shape, jnp.float32, P(None, "tp")),
-                    )
-                )
-        self._linear = len(self._pool_specs) != sum(hasattr(x, "attn") for x in layers)
+        self._pool_specs = _pool_specs(model, cfg, tp)
+        self._linear = any(not hasattr(x, "attn") for x in layers)
+        if self._linear:
+            linear = next(x.linear_attn for x in layers if not hasattr(x, "attn"))
+            self._conv_k = linear.conv_kernel_size
         self._block_q = EXTEND_TILE
         self._align = max(self._block_q, _DELTANET_CHUNK if self._linear else 1)
-        self._fork_slack = cfg.max_group * S
         self._free_slots = list(range(num_slots - 1, steps.TRASH_SLOT, -1))
         self._carry_shape = (num_slots, 3)
         self._pools = None
@@ -363,6 +490,31 @@ class Engine:
         self._thread = threading.Thread(target=self._loop, args=(ready,), daemon=True)
         self._thread.start()
         return ready.result()
+
+    def _program_temp_bytes(self) -> int:
+        """Temp buffers of the largest decode and extend programs, compiled from abstract values;
+        they do not depend on the pool's size."""
+        abstract = lambda shape, dtype, spec: jax.ShapeDtypeStruct(
+            shape, dtype, sharding=NamedSharding(self._mesh, spec)
+        )
+        pools = [tuple(abstract(*spec) for spec in specs) for specs in self._pool_specs]
+        state = [cast.out_info for cast in self._to_inference]
+        carry = abstract(self._carry_shape, jnp.int32, P())
+        B, T = max(self.cfg.decode_buckets), max(self.cfg.extend_buckets)
+        with jax.set_mesh(self._mesh):
+            decode = self._decode_jit.lower(
+                state,
+                pools,
+                carry,
+                *self._decode_inputs([], B),
+                self._eos,
+                num_steps=self.cfg.decode_steps,
+                num_work=B + self.cfg.spare_work,
+            ).compile()
+            extend = self._extend_jit.lower(
+                state, pools, *self._extend_inputs([], T), block_q=self._block_q
+            ).compile()
+        return max(c.memory_analysis().temp_size_in_bytes for c in (decode, extend))
 
     def _warmup(self) -> dict[str, float]:
         self._state = [cast(x) for cast, x in zip(self._to_inference, self._state)]
@@ -513,30 +665,46 @@ class Engine:
             self._command = cmd = ()
 
     def _set_weights(self, params: dict, version: int, submitted: float) -> dict:
+        """Receives ``params`` bucket by bucket and writes each leaf into its live buffer in place:
+        a push holds one bucket beside the inference state, not a second copy of it. The engine
+        thread dispatches no decode call meanwhile, so every leaf changes version between the same
+        two decode calls."""
         t0 = time.perf_counter()
         abstract = jax.tree.leaves(self._abstract)
-        received, moved = {}, collections.Counter()
-        # One leaf at a time, so the source devices hold at most one leaf's pieces in flight.
+        moved = collections.Counter()
+        order, xs = [], []
         for path, x in jax.tree_util.tree_flatten_with_path(params)[0]:
             i = self._index.get(_key(path))
             if i is None or x.shape != abstract[i].shape:
                 raise ValueError(f"{jax.tree_util.keystr(path)}: not a model leaf of this shape")
             via = "p2p" if _crosses(x, abstract[i].sharding) else "local"
             moved[f"{via}_bytes"] += x.size * jnp.dtype(abstract[i].dtype).itemsize
-            received[i] = jax.block_until_ready(_put(x, abstract[i].sharding, abstract[i].dtype))
+            order.append(i)
+            xs.append(x)
+        buckets = _put_buckets(
+            xs,
+            [abstract[i].sharding for i in order],
+            [abstract[i].dtype for i in order],
+            self.cfg.push_bucket_bytes,
+        )
+        wait_s = 0.0
+        waited = False
+        for leaves, placed in buckets:
+            if not waited:
+                # The first bucket travels while the decode call in flight runs; it reads the
+                # live buffers, so the first write waits for it.
+                t = time.perf_counter()
+                jax.block_until_ready([call.out for call in self._inflight])
+                wait_s, waited = time.perf_counter() - t, True
+            for k, x in zip(leaves, placed):
+                i = order[k]
+                self._state[i] = self._write[i](self._state[i], x)
         t1 = time.perf_counter()
-        # The old leaves go before the new ones materialize, once the decode call in flight, which
-        # reads them, is done: a push then needs the received params plus one inference state.
-        jax.block_until_ready([call.out for call in self._inflight])
-        t2 = time.perf_counter()
-        for i, x in received.items():
-            self._state[i].delete()
-            self._state[i] = self._to_inference[i](x)
-        jax.block_until_ready([self._state[i] for i in received])
+        jax.block_until_ready([self._state[i] for i in order])
         self._version = version
         return dict(
-            version=version, leaves=len(received), queue_s=t0 - submitted, put_s=t1 - t0,
-            wait_s=t2 - t1, cast_s=time.perf_counter() - t2, **moved,
+            version=version, leaves=len(order), queue_s=t0 - submitted, put_s=t1 - t0 - wait_s,
+            wait_s=wait_s, cast_s=time.perf_counter() - t1, **moved,
         )
 
     def _new_session(self, tokens: list[int]) -> _Session:
@@ -671,22 +839,16 @@ class Engine:
     def _step_extend(self) -> None:
         cap = self.cfg.extend_buckets[-1]
         S, A = self.cfg.page_size, self._align
-        items, used, rows, forks = [], 0, 0, 0
+        items, used, rows = [], 0, 0
         while self._extend_queue:
             s = self._extend_queue[0]
             todo = len(s.tokens) - s.length
             room = (cap - used) // A * A
             take = todo if -(-todo // A) * A <= room else room // max(A, S) * max(A, S)
             final = take == todo
-            new_forks = len(s.forks) if final else 0
-            new_rows = 1 + new_forks if final else 0
-            # At most max_group forks per extend bounds both the forks' KV page-tail writes
-            # (_fork_slack) and the DeltaNet state writes (W in _linear_extend).
-            if (
-                take <= 0
-                or rows + new_rows > self.cfg.extend_rows
-                or forks + new_forks > self.cfg.max_group
-            ):
+            new_rows = 1 + len(s.forks) if final else 0
+            # Only tokens and rows bound an extend; _forks(T) sizes the forks' writes to match.
+            if take <= 0 or rows + new_rows > self.cfg.extend_rows:
                 break
             if not s.admitted:
                 if not self._admissible(s):
@@ -700,7 +862,6 @@ class Engine:
             items.append((s, s.length, s.length + take, final))
             used += -(-take // A) * A
             rows += new_rows
-            forks += new_forks
         if not items:
             if not any(x.admitted for x in self._sessions.values()):
                 raise OutOfPages(
@@ -733,11 +894,16 @@ class Engine:
         fork.admitted = True
         self._alloc(fork, len(lead.tokens))
 
+    def _forks(self, T: int) -> int:
+        """The most forks an extend of ``T`` tokens carries: fewer than ``extend_rows`` rows, and
+        each forked lead takes at least ``_align`` of the tokens."""
+        return min(self.cfg.extend_rows, T // self._align * (self.cfg.max_group - 1))
+
     def _extend_inputs(self, items, T: int):
         S, Q, A = self.cfg.page_size, self._block_q, self._align
         N = T // Q
         R = self.cfg.extend_rows
-        W = T + self._fork_slack
+        W = T + self._forks(T) * S  # a fork's private copy of the prompt's partial last page
         tokens = np.zeros(T, np.int32)
         positions = np.zeros(T, np.int32)
         write_src = np.arange(W, dtype=np.int32) % T
@@ -792,7 +958,7 @@ class Engine:
         """DeltaNet metadata for the packed batch; see ``omegalax.models.qwen3_5.cache``."""
         K, A, C = self._conv_k, self._align, _DELTANET_CHUNK
         K1 = K - 1
-        W = T // A + self.cfg.max_group
+        W = T // A + self._forks(T)
         zero_row = T + steps.ZERO_SLOT * K1
         F = T // A * K1
         valid = np.zeros(T, bool)
@@ -861,6 +1027,10 @@ class Engine:
         self.stats["decode_calls"] += 1
         self.stats["decode_row_steps"] += K * B
         self.stats["decode_rows"] += len(rows)
+        # Per call: sessions with a turn (decoding, or waiting for an extend) and all sessions
+        # (the rest are between turns, i.e. waiting for the client).
+        self.stats["decode_turns"] += sum(s.turn is not None for s in self._sessions.values())
+        self.stats["decode_sessions"] += len(self._sessions)
         return True
 
     def _process_decode(self) -> None:
@@ -869,13 +1039,13 @@ class Engine:
         tok_KB, logp_KB, valid_KB = (np.asarray(x) for x in call.out)
         self.stats["decode_s"] += time.perf_counter() - t
         counts = valid_KB.sum(axis=0)
-        self.stats["decode_tokens"] += int(counts.sum())
         for b, (s, turn) in enumerate(call.rows):
             turn.inflight -= 1
             if s.turn is not turn:
                 self.stats["decode_masked_rows"] += 1
                 continue
             n = int(counts[b])
+            self.stats["decode_tokens"] += n
             s.length += n
             self._record(s, tok_KB[:n, b].tolist(), logp_KB[:n, b].tolist(), call.version)
 
