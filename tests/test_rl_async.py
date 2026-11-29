@@ -91,7 +91,7 @@ class AsyncInvariantsTest(absltest.TestCase):
                    "Explain recursion with ten detailed examples.", "List one hundred animals and a fact each."]
         tasks = ({"prompt": [{"role": "user", "content": p}]} for _ in iter(int, 1) for p in prompts)
         cfg_loop = loop.LoopConfig(num_steps=6, groups_per_step=3, rollout_groups=9,
-                                   max_staleness=MAX_STALENESS, untrained_steps=MAX_STALENESS,
+                                   max_staleness=MAX_STALENESS, max_untrained=(MAX_STALENESS + 1) * 3,
                                    rollout=RolloutConfig(4, 1500, 1.0), seed=0,
                                    eval_every=2, eval_samples=1, eval_concurrency=4,
                                    dump_every=1000, save_every=0, ckpt_every=0)

@@ -66,11 +66,11 @@ class _World:
                        error="injected" if task.get("fail") else "") for _ in range(cfg.group_size)]
 
 
-def _run(tasks, steps, G, R, max_staleness, step_s=0.005, timeout=60.0, untrained_steps=None):
+def _run(tasks, steps, G, R, max_staleness, step_s=0.005, timeout=60.0, max_untrained=None):
     world = _World(step_s)
     cfg = loop.LoopConfig(
         num_steps=steps, groups_per_step=G, rollout_groups=R, max_staleness=max_staleness,
-        untrained_steps=max_staleness if untrained_steps is None else untrained_steps,
+        max_untrained=(max_staleness + 1) * G if max_untrained is None else max_untrained,
         rollout=RolloutConfig(GROUP_SIZE, 16, 1.0), seed=0, eval_every=1000, eval_samples=1, eval_concurrency=2,
         dump_every=1000, save_every=0, ckpt_every=0,
     )
@@ -103,24 +103,25 @@ class FeedTest(absltest.TestCase):
         self.assertEqual(due - set(trained), set())
         self.assertLessEqual(world.untrained_max, (eta + 1) * G)
 
-    def test_untrained_steps_bounds_the_backlog_apart_from_max_staleness(self):
-        G, R, eta, A, steps = 4, 8, 4, 1, 15
-        # Rollouts far faster than the trainer, plus stragglers: with untrained_steps = max_staleness the
-        # completed backlog fills (eta + 1) * G; a smaller untrained_steps caps it at (A + 1) * G and cuts the
-        # typical staleness, while stragglers still train within max_staleness.
+    def test_max_untrained_bounds_the_backlog_apart_from_max_staleness(self):
+        G, R, eta, U, steps = 4, 8, 4, 8, 15
+        # Rollouts far faster than the trainer, plus stragglers: under policy P (max_untrained = (eta + 1) * G)
+        # the completed backlog fills that bound; a smaller max_untrained caps it at U and cuts the typical
+        # staleness, while stragglers still train within max_staleness.
         tasks = lambda: ({"delay": 0.3 if i % 11 == 5 else 0.001} for i in itertools.count())
         lags = {}
-        for a in (eta, A):
-            world, _ = _run(tasks(), steps, G, R, eta, step_s=0.03, untrained_steps=a)
-            self.assertLessEqual(world.untrained_max, (a + 1) * G)
-            lags[a] = [version - oldest for version, groups in world.trained for _, oldest in groups]
-            self.assertLessEqual(max(lags[a]), eta)
+        for u in ((eta + 1) * G, U):
+            world, _ = _run(tasks(), steps, G, R, eta, step_s=0.03, max_untrained=u)
+            self.assertLessEqual(world.untrained_max, u)
+            lags[u] = [version - oldest for version, groups in world.trained for _, oldest in groups]
+            self.assertLessEqual(max(lags[u]), eta)
             trained = [gid for _, groups in world.trained for gid, _ in groups]
             self.assertEqual(len(trained), len(set(trained)), "a group was trained twice")
-        self.assertGreater(world.untrained_max, A * G)  # the bound binds
-        self.assertLess(np.mean(lags[A]), np.mean(lags[eta]) - 1)
-        with self.assertRaises(ValueError):
-            _run(tasks(), 1, G, R, eta, untrained_steps=eta + 1)
+        self.assertGreater(world.untrained_max, U - G)  # the bound binds
+        self.assertLess(np.mean(lags[U]), np.mean(lags[(eta + 1) * G]) - 1)
+        for bad in (G - 1, (eta + 1) * G + 1):
+            with self.assertRaises(ValueError):
+                _run(tasks(), 1, G, R, eta, max_untrained=bad)
 
     def test_max_staleness_zero_is_synchronous(self):
         G = 4
