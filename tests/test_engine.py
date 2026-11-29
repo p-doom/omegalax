@@ -24,6 +24,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGe
 
 from omegalax.distributed.mesh import mesh_rules
 from omegalax.engine import Engine, EngineConfig, Request
+from omegalax.engine.engine import _put
 from omegalax.text import api as text_api
 from omegalax.models.qwen3.loader import create_qwen3_from_safetensors
 from omegalax.models.qwen3_5.loader import create_qwen3_5_from_safetensors
@@ -615,6 +616,85 @@ class PeakMemoryTest(absltest.TestCase):
             f"{before / 2**30:.2f} GiB; peak {peak / 2**30:.2f} GiB"
         )
         self.assertLess(peak - before, state_bytes / 2)
+
+
+class WeightPushTest(absltest.TestCase):
+    """A push from the trainer's devices reaches a TP2 engine on other devices device to device.
+    RL's trainer holds the gathered weights replicated on its own devices, and ``jax.device_put``
+    copies those through the host onto head- or vocab-sharded engine leaves (no source shard has
+    a target shard's index): 5 s for Qwen3.5-9B."""
+
+    def test_tp2_push_from_replicated_trainer_devices(self):
+        if jax.device_count() != 4:
+            self.skipTest("four-device test")
+        devices = jax.devices()
+        axes = ("tp", "fsdp", "dp")
+        trainer = jax.make_mesh((1, 2, 1), axes, devices=devices[:2])
+        # Qwen3.5-9B's widths and vocabulary with 8 of its 32 layers: ~14.6 GB of float32 params.
+        cfg = dataclasses.replace(
+            text_api.resolve_config("qwen3.5-smoke-dense"),
+            vocab_size=248_320,
+            hidden_size=4096,
+            intermediate_size=12288,
+            num_hidden_layers=8,
+            layer_types=("linear_attention",) * 3 + ("full_attention",) + ("linear_attention",) * 3
+            + ("full_attention",),
+            num_attention_heads=16,
+            num_key_value_heads=4,
+            head_dim=256,
+            mrope_section=(11, 11, 10),
+            linear_num_key_heads=16,
+            linear_num_value_heads=32,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+        )
+        engine_mesh = jax.make_mesh((2, 1, 1), axes, devices=devices[2:])
+        with jax.set_mesh(engine_mesh):
+            model = text_api.init_model(cfg, jax.random.key(0), tp_size=2, fsdp_size=1, dp_size=1)[0]
+        specs = nnx.to_pure_dict(nnx.state(model))
+        specs = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), specs)
+        engine = _engine(
+            model,
+            EngineConfig(
+                num_pages=8,
+                max_context=1024,
+                decode_steps=8,
+                decode_buckets=(1,),
+                extend_buckets=(256,),
+                eos_token_ids=(0,),
+                pad_id=1,
+            ),
+        )
+        engine.start()
+        del model
+        leaves, treedef = jax.tree.flatten(specs)
+        replicated = NamedSharding(trainer, P())
+        normal = lambda s, key: jax.jit(
+            lambda: jax.random.normal(jax.random.key(key), s.shape, s.dtype),
+            out_shardings=replicated,
+        )()
+        seconds = []
+        # Fresh arrays per push, as RL's: jax.device_put reuses a host copy it made of an array
+        # before. The first push compiles the per-shard slices.
+        for version in (1, 2):
+            with jax.set_mesh(trainer):
+                params = jax.tree.unflatten(
+                    treedef, [normal(s, version * len(leaves) + i) for i, s in enumerate(leaves)]
+                )
+            jax.block_until_ready(params)
+            t = time.perf_counter()
+            engine.update_weights(params, version).result()
+            jax.block_until_ready(engine._state)
+            seconds.append(time.perf_counter() - t)
+        engine.stop()
+        gb = sum(x.nbytes for x in jax.tree.leaves(params)) / 1e9
+        print(f"TP2 push of {gb:.1f} GB from the trainer's devices: {seconds[1]:.2f} s (first {seconds[0]:.2f} s)")
+        with jax.set_mesh(engine_mesh):
+            for x, s in zip(jax.tree.leaves(params), jax.tree.leaves(specs)):
+                want = jax.device_put(x, s.sharding)
+                self.assertTrue(bool(jnp.array_equal(_put(x, s.sharding), want)))
+                want.delete()
+        self.assertLess(seconds[1], 1.0)
 
 
 @requires_real_weights
