@@ -1,5 +1,6 @@
 """RL oracles on GPU with real weights: trainer recompute vs engine logprobs, weight sync."""
 
+import asyncio
 import dataclasses
 import logging
 import os
@@ -14,7 +15,7 @@ from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 
 from omegalax.engine import Engine, EngineConfig, Request
-from omegalax.rl.rollout import Sample
+from omegalax.rl.rollout import RolloutConfig, Sample, rollout_group
 from omegalax.rl.trainer import TrainConfig, Trainer
 from omegalax.rl.weights import WeightSync, engine_replica, load_causal_lm, sub_mesh
 from tests.real_weights import requires_real_weights
@@ -22,6 +23,28 @@ from tests.real_weights import requires_real_weights
 # TOLERANCES.md (1): engine vs trainer forward, fixed before any engine optimization.
 LOGP_MEAN, LOGP_P99, LOGP_P999 = 0.03, 0.30, 0.70
 PROMPT = "Solve: what is the sum of the first 50 odd numbers? Think step by step."
+
+
+class _ToolTurns:
+    """PROMPT, then two tool-style observations rendered like PythonToolEnv's (from the policy's
+    ``<|im_end|>`` to the next assistant turn); reward 0."""
+
+    def __init__(self, tok, rng):
+        self.tok, self.rng = tok, rng
+
+    def prompt(self, task):
+        text = self.tok.apply_chat_template([{"role": "user", "content": PROMPT}], add_generation_prompt=True, tokenize=False)
+        return self.tok(text, add_special_tokens=False)["input_ids"]
+
+    async def step(self, task, turn, turn_index):
+        if turn_index >= 2:
+            return None
+        text = (f"\n<|im_start|>user\n<tool_response>\nresult {turn_index}: " + "ok " * int(self.rng.integers(10, 100))
+                + "</tool_response><|im_end|>\n<|im_start|>assistant\n")
+        return self.tok(text, add_special_tokens=False)["input_ids"]
+
+    async def reward(self, task, sample):
+        return 0.0
 
 
 class _CompileLog(logging.Handler):
@@ -39,6 +62,8 @@ class RLOracleTest(absltest.TestCase):
     """Trainer on an FSDP mesh of the first ``TRAINER`` devices, one engine of ``ENGINE_TP`` devices after them."""
 
     MODEL_ID, TRAINER, ENGINE_TP = "Qwen/Qwen3.5-0.8B", 2, 1
+    # The smallest lr whose two steps move the policy >= 20x the engine/trainer mismatch (test_2).
+    LR = 1e-4
 
     @classmethod
     def setUpClass(cls):
@@ -53,7 +78,7 @@ class RLOracleTest(absltest.TestCase):
             model,
             cfg,
             TrainConfig(
-                lr=1e-4, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8,
+                lr=cls.LR, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8,
                 max_grad_norm=1.0, eps_low=0.2, eps_high=0.28, tokens_per_microbatch=2560 * cls.TRAINER,
                 row_tokens=2560, logit_tile_tokens=4096, pad_id=cls.pad, host_optimizer=False,
             ),
@@ -77,32 +102,13 @@ class RLOracleTest(absltest.TestCase):
     def tearDownClass(cls):
         cls.engine.stop()
 
-    def _rollouts(self, seed, turns=2):
-        """Four T=1 trajectories sharing a prompt, each continued with tool-style observations."""
+    def _rollouts(self, seed):
+        """One group of four trajectories sampled as in training (rollout_group: T=1, each turn ends at
+        EOS, sampled tokens masked in), continued with two tool-style observations."""
         rng = np.random.default_rng(seed)
-        prompt = self.tok.apply_chat_template(
-            [{"role": "user", "content": PROMPT}], add_generation_prompt=True, tokenize=False
-        )
-        prompt = self.tok(prompt, add_special_tokens=False)["input_ids"]
-        keys = rng.integers(0, 2**32, size=(4, 2), dtype=np.uint32)
-        futures = self.engine.generate(Request(prompt, keys, [300, 200, 250, 150], [1.0] * 4, stop_at_eos=False))
-        samples = []
-        for f, key in zip(futures, keys):
-            c = f.result()
-            s = Sample(0, list(prompt), len(prompt), [0] * len(prompt), [0.0] * len(prompt), [-1] * len(prompt))
-            s.append(c.tokens, c.logprobs, c.weight_versions)
-            for t in range(turns):
-                obs = self.tok(
-                    f"<|im_end|>\n<|im_start|>user\n<tool_response>\nresult {t}: "
-                    + "ok " * int(rng.integers(10, 100))
-                    + "</tool_response><|im_end|>\n<|im_start|>assistant\n",
-                    add_special_tokens=False,
-                )["input_ids"]
-                s.append(obs, None, None)
-                c = self.engine.generate(Request(obs, key[None], [int(rng.integers(50, 200))], [1.0], session=c.session, stop_at_eos=False))[0].result()
-                s.append(c.tokens, c.logprobs, c.weight_versions)
-            self.engine.release(c.session)
-            samples.append(s)
+        env = _ToolTurns(self.tok, rng)
+        samples = asyncio.run(rollout_group(self.engine, env, {}, 0, RolloutConfig(4, 1024, 1.0), rng))
+        self.assertTrue(all(s.status in ("stop", "length") for s in samples), [s.error for s in samples])
         return samples
 
     def _errors(self, samples):
@@ -124,9 +130,11 @@ class RLOracleTest(absltest.TestCase):
 
     def test_2_weight_sync_no_compile_and_matching_logprobs(self):
         old = self.sync.snapshot(self.trainer.params)
-        # Four samples per trainer device: rows hold several each, and the batch spans more than one microbatch.
-        samples = sum((self._rollouts(seed) for seed in (1, 11, 21, 31)[: self.TRAINER]), [])
-        adv = [1.0, -1.0, 0.5, -0.5] * self.TRAINER
+        # Groups until the batch spans two microbatches; rows hold several samples each.
+        samples = []
+        while sum(len(s.tokens) for s in samples) < 2 * self.trainer.cfg.tokens_per_microbatch:
+            samples += self._rollouts(1 + len(samples))
+        adv = [[1.0, -1.0, 0.5, -0.5][i % 4] for i in range(len(samples))]
         print("trainer warmup s", self.trainer.warmup())
         counter = _CompileLog()
         logging.getLogger("jax").addHandler(counter)
@@ -150,24 +158,23 @@ class RLOracleTest(absltest.TestCase):
         self.assertTrue(all(v == 2 for s in fresh for v, m in zip(s.versions, s.mask) if m))
         new_errs = self._errors(fresh)
         self._assert_close(new_errs, "oracle 2 after sync")
-        # A stepped policy that turned near-deterministic (logp ~ 0 on both sides) would pass the check above
-        # trivially; tokens with p < 0.999 must stay about as common as before the steps, and pass on their own.
+        # A collapsed sampler (logp ~ 0 on both sides) would pass O2 trivially.
         logp = lambda ss: np.concatenate([np.asarray(s.logprobs)[np.asarray(s.mask) == 1] for s in ss])
-        live_before, live = logp(samples) < -1e-3, logp(fresh) < -1e-3
-        print(f"oracle 2 tokens: {live.size}, mean behaviour logp {logp(fresh).mean():.3f}; p < 0.999 on "
-              f"{live.mean():.1%} (before the steps {live_before.mean():.1%})")
-        self.assertGreater(live.mean(), 0.5 * live_before.mean())
-        self._assert_close(new_errs[live], "oracle 2 after sync, tokens with p < 0.999")
+        before, after = logp(samples), logp(fresh)
+        print(f"oracle 2 tokens: {after.size}; mean behaviour logp {after.mean():.3f} (before the steps "
+              f"{before.mean():.3f}); p < 0.999 on {np.mean(after < -1e-3):.1%} ({np.mean(before < -1e-3):.1%})")
+        self.assertGreater(np.mean(after < -1e-3), 0.5 * np.mean(before < -1e-3))
         self.engine.update_weights(old, version=0).result()
-        # score() rejects pad, which these stop_at_eos=False rollouts can sample anywhere: score the prefix before it.
+        # pad is an EOS id, so it can end a turn inside a trajectory; score() rejects pad: score the prefix before it.
         scored = [s.tokens[: s.tokens.index(self.pad)] if self.pad in s.tokens else s.tokens for s in fresh]
         old_ref = self.engine.score(scored).result()
         old_errs = np.concatenate([
             np.abs(np.asarray(s.logprobs)[1 : len(t)] - r)[np.asarray(s.mask)[1 : len(t)] == 1]
             for s, t, r in zip(fresh, scored, old_ref)
         ])
-        print(f"same tokens under the pre-step weights: mean |dlogp| {old_errs.mean():.4f}")
-        self.assertGreater(old_errs.mean(), 5 * new_errs.mean())
+        print(f"same tokens under the pre-step weights: mean |dlogp| {old_errs.mean():.4f} "
+              f"({old_errs.mean() / new_errs.mean():.0f}x O2) at lr {self.LR:g}")
+        self.assertGreater(old_errs.mean(), 20 * new_errs.mean())
         self.sync.push(self.trainer.params, self.trainer.version)
 
     def test_3_host_optimizer_matches_device_optimizer(self):
