@@ -10,6 +10,7 @@ import grain
 import numpy as np
 
 from omegalax.distributed.mesh import ensure_mesh
+from omegalax.models.qwen3.config import make_config
 from omegalax.models.qwen3_vl.config import make_vl_config
 from omegalax.models.qwen3_vl.model import get_rope_index
 from omegalax.models.sharding_runtime import shard_batch_dict
@@ -124,19 +125,21 @@ class TextSFTTrainingTest(absltest.TestCase):
             weight_decay=0.0,
             print_every=0,
         )
-        batch = _make_synthetic_sft_batch(1, 8, 32000)
+        cfg = make_config("qwen3-smoke")
+        batch = _make_synthetic_sft_batch(1, 8, cfg.vocab_size)
         data_iter = _make_grain_batch_iter(batch)
 
         _, metrics = text_trainer.run_sft(
-            "qwen3-smoke",
+            cfg,
             train_cfg,
             data_iter,
             log_every=0,
             tp_size=1,
             fsdp_size=1,
             dp_size=1,
+            text_attn_backend="xla",
         )
-        self.assertIn("loss", metrics)
+        self.assertTrue(np.isfinite(metrics["loss"]))
         self.assertIn("supervised_tokens", metrics)
         self.assertGreater(metrics["supervised_tokens"], 0)
         self.assertEqual(int(metrics["step"]), 1)
@@ -153,19 +156,21 @@ class VLMSFTTrainingTest(absltest.TestCase):
             weight_decay=0.0,
             print_every=0,
         )
-        batch = _make_synthetic_sft_batch(1, 4, 32000)
+        cfg = make_vl_config("qwen3-vl-smoke")
+        batch = _make_synthetic_sft_batch(1, 4, cfg.vocab_size)
         data_iter = _make_grain_batch_iter(batch)
 
         _, metrics = vlm_trainer.run_sft(
-            "qwen3-vl-smoke",
+            cfg,
             train_cfg,
             data_iter,
             log_every=0,
             tp_size=1,
             fsdp_size=1,
             dp_size=1,
+            text_attn_backend="xla",
         )
-        self.assertIn("loss", metrics)
+        self.assertTrue(np.isfinite(metrics["loss"]))
         self.assertIn("supervised_tokens", metrics)
         self.assertGreater(metrics["supervised_tokens"], 0)
         self.assertEqual(int(metrics["step"]), 1)
@@ -184,15 +189,16 @@ class VLMSFTTrainingTest(absltest.TestCase):
         data_iter = _make_grain_batch_iter(batch)
 
         _, metrics = vlm_trainer.run_sft(
-            "qwen3-vl-smoke",
+            make_vl_config("qwen3-vl-smoke"),
             train_cfg,
             data_iter,
             log_every=0,
             tp_size=1,
             fsdp_size=1,
             dp_size=1,
+            text_attn_backend="xla",
         )
-        self.assertIn("loss", metrics)
+        self.assertTrue(np.isfinite(metrics["loss"]))
         self.assertIn("supervised_tokens", metrics)
         self.assertGreater(metrics["supervised_tokens"], 0)
         self.assertEqual(int(metrics["step"]), 1)
