@@ -361,7 +361,11 @@ class TextAttention(nnx.Module):
         object.__setattr__(self, "_attn_kind", "text")
 
     def __call__(
-        self, hidden_BTD: jax.Array, sin_BTK: jax.Array, cos_BTK: jax.Array, segment_ids_BT: jax.Array
+        self,
+        hidden_BTD: jax.Array,
+        sin_BTK: jax.Array,
+        cos_BTK: jax.Array,
+        segment_ids_BT: jax.Array,
     ) -> jax.Array:
         B, T, _ = hidden_BTD.shape
         q_proj_BTF = self.q_proj(hidden_BTD, out_sharding=self.shd_cfg.act_btf)
@@ -424,7 +428,11 @@ class TextDecoderLayer(nnx.Module):
 
     @(partial(jax.remat, static_argnums=0) if DECODER_LAYER_REMAT else (lambda f: f))
     def __call__(
-        self, hidden_BTD: jax.Array, sin_BTK: jax.Array, cos_BTK: jax.Array, segment_ids_BT: jax.Array
+        self,
+        hidden_BTD: jax.Array,
+        sin_BTK: jax.Array,
+        cos_BTK: jax.Array,
+        segment_ids_BT: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
         hidden_BTD = hidden_BTD + self.attn(
             self.input_layernorm(hidden_BTD), sin_BTK, cos_BTK, segment_ids_BT
