@@ -38,6 +38,11 @@ import numpy as np
 _STATE_U_BLOCK = 32
 
 
+def _dot(a: jax.Array, b: jax.Array) -> jax.Array:
+    """``a @ b`` with float32 accumulation, as ``pl.dot`` did (removed in jax 0.12)."""
+    return jax.lax.dot_general(a, b, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+
+
 def _l2norm(x: jax.Array, axis: int = -1, eps: float = 1e-6) -> jax.Array:
     inv_norm = jax.lax.rsqrt((x * x).sum(axis=axis, keepdims=True) + eps)
     return x * inv_norm
@@ -80,11 +85,11 @@ def _state_pass_kernel(
         # Save state at the start of this chunk for the parallel output pass.
         state_out_ref[j] = state.astype(state_out_ref.dtype)
 
-        v_prime = pl.dot(kcd, state)
+        v_prime = _dot(kcd, state)
         v_new = u_pre - v_prime
         v_new_out_ref[j] = v_new.astype(v_new_out_ref.dtype)
 
-        new_state = df * state + pl.dot(k_dec.T, v_new)
+        new_state = df * state + _dot(k_dec.T, v_new)
         return new_state
 
     jax.lax.fori_loop(0, J, body, state_init)
@@ -109,9 +114,9 @@ def _state_pass_bwd_kernel(
 
     def body(i, dstate):
         j = J - 1 - i
-        dv_total = dv_new_ref[j] + pl.dot(k_dec_ref[j], dstate)
+        dv_total = dv_new_ref[j] + _dot(k_dec_ref[j], dstate)
         dv_total_out_ref[j] = dv_total
-        dstate_in = df_ref[j] * dstate - pl.dot(kcd_ref[j].T, dv_total) + dstate_in_ref[j]
+        dstate_in = df_ref[j] * dstate - _dot(kcd_ref[j].T, dv_total) + dstate_in_ref[j]
         dstate_in_out_ref[j] = dstate_in
         return jnp.where(idx_ref[j] >= 0, 0.0, dstate_in)
 
