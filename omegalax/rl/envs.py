@@ -148,16 +148,30 @@ class PythonToolEnv(MathEnv):
             proc = await asyncio.create_subprocess_exec(
                 *self._cmd, code, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
             )
+
+            async def output():
+                # At most the visible limit is kept (UTF-8: <= 4 bytes per character); the rest is drained and
+                # dropped, so the child never blocks on a full pipe and an endless printer cannot grow this process.
+                kept, dropped = bytearray(), False
+                while chunk := await proc.stdout.read(1 << 16):
+                    room = max(4 * self.tool_output_chars - len(kept), 0)
+                    kept += chunk[:room]
+                    dropped |= len(chunk) > room
+                await proc.wait()
+                return bytes(kept), dropped
+
+            reader = asyncio.ensure_future(output())
             try:
-                out, _ = await asyncio.wait_for(proc.communicate(), self.tool_timeout_s)
+                out, dropped = await asyncio.wait_for(asyncio.shield(reader), self.tool_timeout_s)
             except TimeoutError:
                 proc.kill()
-                await proc.wait()
+                # The reader drains the pipe to EOF: an unread pipe pauses, never closes, and wait() never returns.
+                await reader
                 self._seconds.append(time.perf_counter() - t0)
                 self._timeouts += 1
                 return f"Error: execution timed out after {self.tool_timeout_s:g} s."
             self._seconds.append(time.perf_counter() - t0)
         text = out.decode(errors="replace")
-        if len(text) > self.tool_output_chars:
+        if dropped or len(text) > self.tool_output_chars:
             text = text[: self.tool_output_chars] + "\n... (output truncated)"
         return text if text.strip() else "(no output)"

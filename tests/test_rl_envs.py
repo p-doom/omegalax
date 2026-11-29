@@ -124,6 +124,20 @@ class EnvTest(absltest.TestCase):
         self.assertLess(stats["tool/seconds_p50"], 5.0)
         self.assertEqual(env.stats(), {"tool/calls": 0})
 
+    def test_endless_output_keeps_parent_memory_bounded(self):
+        # Output past the visible limit is drained and dropped, not buffered: a 3 s printer writes gigabytes.
+        chars = 8 << 20
+        env = PythonToolEnv(self.tok, self.pool, 10.0, thinking=True, max_turns=4, tool_timeout_s=3.0,
+                            tool_memory_bytes=2 << 30, tool_output_chars=chars, max_tool_procs=1)
+        # The resident high-water mark: a buffer freed after the call still raised it.
+        peak = lambda: next(int(l.split()[1]) << 10 for l in open("/proc/self/status") if l.startswith("VmHWM:"))
+        before = peak()
+        out = asyncio.run(env.run_python("import sys\nwhile True:\n    sys.stdout.write('x' * 65536)"))
+        self.assertIn("timed out", out)
+        self.assertLess(peak() - before, 2 * 4 * chars)
+        out = asyncio.run(env.run_python("print('y' * 20_000_000)"))
+        self.assertEqual(len(out), chars + len("\n... (output truncated)"))
+
     def test_reward_failure_makes_the_sample_missing(self):
         class Broken(MathEnv):
             async def reward(self, task, sample):
