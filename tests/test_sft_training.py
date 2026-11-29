@@ -7,6 +7,7 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 from absl.testing import absltest
 
 import grain
+import jax
 import numpy as np
 
 from omegalax.distributed.mesh import ensure_mesh
@@ -176,6 +177,8 @@ class VLMSFTTrainingTest(absltest.TestCase):
         self.assertEqual(int(metrics["step"]), 1)
 
     def test_one_step_sft_multimodal_qwen3_vl(self):
+        if jax.default_backend() != "gpu":
+            self.skipTest("the Qwen3-VL vision tower runs cuDNN packed attention")
         train_cfg = vlm_trainer.TrainConfig(
             seed=0,
             batch_size=1,

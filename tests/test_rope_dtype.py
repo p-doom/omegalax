@@ -12,6 +12,7 @@ from unittest import mock
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
+import jax
 import jax.numpy as jnp
 from absl.testing import absltest
 
@@ -108,14 +109,17 @@ class Qwen3_5TextRopeDtypeTest(_RopeDtypeTestBase):
     """Qwen3.5 TextModel: generate_text_rope in fp32, cos/sin cast to model dtype before layers."""
 
     def test_rope_dtype_through_text_forward(self):
-        from flax import nnx
         from omegalax.models.qwen3_5.config import make_config
         from omegalax.models.qwen3_5 import model as model_mod
         from omegalax.models.qwen3_5 import rope as rope_mod
+        from omegalax.text import api as text_api
 
         cfg = make_config("qwen3.5-smoke")
         text_cfg = dataclasses.replace(cfg.text_config, dtype=MODEL_DTYPE)
-        model = model_mod.Qwen3_5ForCausalLM(text_cfg, rngs=nnx.Rngs(0))
+        # The trainers' constructor: it gives tokamax the q sharding its GQA path needs.
+        model, _ = text_api.init_model(
+            text_cfg, jax.random.key(0), tp_size=1, fsdp_size=1, dp_size=1
+        )
         on_xla(model)
 
         gen_calls = []
