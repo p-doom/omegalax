@@ -7,6 +7,7 @@ import jax.numpy as jnp
 from flax import nnx
 from jax.sharding import PartitionSpec, reshard
 
+from omegalax.attention import segment_ids_to_kstart
 from omegalax.models.shard_config import ShardConfig
 from .attention import Attention
 from .config import Qwen3_5Config, Qwen3_5TextConfig
@@ -282,8 +283,9 @@ class TextModel(nnx.Module):
             segment_ids_BT = jnp.ones((B, T), dtype=jnp.int32)
 
         if position_ids_ZBT is None:
-            seq_pos = jnp.arange(T, dtype=jnp.int32)[None, :]
-            position_ids_BT = jnp.broadcast_to(seq_pos, (B, T))
+            position_ids_BT = jnp.arange(T, dtype=jnp.int32)[None, :] - segment_ids_to_kstart(
+                segment_ids_BT
+            )
             position_ids_ZBT = jnp.stack([position_ids_BT] * 3, axis=0)
         elif position_ids_ZBT.ndim == 2:
             position_ids_ZBT = jnp.stack([position_ids_ZBT] * 3, axis=0)
