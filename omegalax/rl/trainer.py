@@ -201,6 +201,11 @@ class Trainer:
         updates, opt_state = self.tx.update(grads, opt_state, params)
         return optax.apply_updates(params, updates), opt_state, grad_norm
 
+    def restore(self, master, opt_state, version: int) -> None:
+        """Continues from a saved master and optimizer state, placed like this trainer's."""
+        self.master, self.opt_state, self.version = master, opt_state, version
+        self.params = jax.device_put(master, self._param_shardings)
+
     def _logprobs_fn(self, params, tokens_BT, segment_ids_BT):
         return self._forward(params, tokens_BT, segment_ids_BT)[0]
 
@@ -290,8 +295,6 @@ class Trainer:
             )
         self.params = jax.device_put(self.master, self._param_shardings)
         sums = jax.device_get(sums)
-        if not np.isfinite(float(grad_norm)):
-            raise FloatingPointError(f"Gradient norm {float(grad_norm)} at loss_scale {self.cfg.loss_scale}.")
         # Per-token |log pi - log mu| on trained tokens, for quantiles and Miles' sample mean.
         per_token, per_sample = [np.zeros(0)], [np.zeros(0)]
         for s, mb in zip(sums, mbs):
@@ -302,6 +305,12 @@ class Trainer:
         per_token, per_sample = np.concatenate(per_token), np.concatenate(per_sample)
         totals = {k: sum(float(s[k]) for s in sums) for k in (sums[0] if sums else ())}
         jax.block_until_ready(self.params)
+        grad_norm = float(grad_norm)
+        # Raised before the caller pushes or checkpoints the update.
+        if not np.isfinite(grad_norm):
+            raise FloatingPointError(
+                f"Non-finite gradient norm {grad_norm} at version {self.version} (loss_scale {self.cfg.loss_scale})."
+            )
         seconds = time.perf_counter() - t0
         self.version += 1
         flops = sum(
@@ -315,7 +324,7 @@ class Trainer:
         return {
             "train/seconds": seconds,
             "train/microbatches": len(mbs),
-            "train/grad_norm": float(grad_norm),
+            "train/grad_norm": grad_norm,
             "train/loss_tokens": total_tokens,
             "train/active_frac": get("tokens") / total_tokens,
             "train/entropy": get("entropy") / n,

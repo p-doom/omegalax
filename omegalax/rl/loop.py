@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import itertools
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +33,11 @@ class LoopConfig:
     eval_concurrency: int
     dump_every: int
     save_every: int
+    ckpt_every: int
+
+
+# The loop state a run that does not resume starts from.
+FRESH = {"next_gid": 0, "dropped_error": 0, "dropped_stale": 0, "wall_s": 0.0}
 
 
 def jsonl_tasks(path: str, seed: int) -> Iterator[dict]:
@@ -80,16 +86,18 @@ def _engine_totals(engines) -> np.ndarray:
 
 
 async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iterator[dict],
-              eval_tasks: list[dict], cfg: LoopConfig, log, dump, save):
-    """Trains ``cfg.num_steps`` steps; ``log`` receives each step's metrics and each evaluation
-    (started before step 1 and after every ``eval_every`` steps), ``dump`` the trained samples of
-    every ``dump_every``-th step, ``save`` the policy (``sync.gather`` output) after every
-    ``save_every``-th step (0: never)."""
+              eval_tasks: list[dict], cfg: LoopConfig, log, dump, save, checkpoint, start: dict):
+    """Trains from ``trainer.version`` to ``cfg.num_steps``; ``log`` receives each step's metrics and
+    each evaluation (started before the first step and after every ``eval_every`` steps), ``dump`` the
+    trained samples of every ``dump_every``-th step, ``save`` the policy (``sync.gather`` output) after
+    every ``save_every``-th step and ``checkpoint`` the loop state after every ``ckpt_every``-th
+    (0: never). ``start`` is a loop state: groups consumed, dropped counts and training wall clock.
+    Groups in flight at a checkpoint are not saved; a resumed run regenerates them in launch order."""
     G = cfg.groups_per_step
     capacity = asyncio.Semaphore((cfg.rollout_ahead + 1) * G)
     ready: asyncio.Queue = asyncio.Queue()
     load = [0] * len(engines)
-    rng = np.random.default_rng(cfg.seed)
+    rng = np.random.default_rng([cfg.seed, trainer.version])
     running = set()
     train_thread = ThreadPoolExecutor(1, thread_name_prefix="trainer")
     loop = asyncio.get_running_loop()
@@ -105,7 +113,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         await ready.put((gid, result))
 
     async def produce():
-        for gid, task in enumerate(tasks):
+        for gid, task in enumerate(itertools.islice(tasks, start["next_gid"], None), start["next_gid"]):
             await capacity.acquire()
             e = int(np.argmin(load))
             load[e] += 1
@@ -122,6 +130,11 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
             t = time.perf_counter()
             save(trainer.version, sync.gather(trainer.params))
             metrics["save_s"] = time.perf_counter() - t
+        if cfg.ckpt_every and trainer.version % cfg.ckpt_every == 0:
+            t = time.perf_counter()
+            checkpoint({"next_gid": next_gid, "dropped_error": dropped["error"], "dropped_stale": dropped["stale"],
+                        "wall_s": t - t_start})
+            metrics["ckpt_s"] = time.perf_counter() - t
         return metrics
 
     # Evaluations can outlast eval_every steps; one budget per engine for all of them keeps every
@@ -133,18 +146,19 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         metrics = await evaluate(engines, env, eval_tasks, cfg.rollout, cfg.eval_samples, eval_slots, rng)
         log({"eval_step": step, "eval/start_wall_s": start, **metrics})
 
-    t_start = time.perf_counter()
-    evals = [asyncio.create_task(eval_at(0))]
+    t_start = time.perf_counter() - start["wall_s"]
+    first = trainer.version
+    evals = [asyncio.create_task(eval_at(first))]
     # The trainer compiles on its own thread while the first groups are generated.
     warmup = loop.run_in_executor(train_thread, trainer.warmup)
     producer = asyncio.create_task(produce())
-    dropped = {"error": 0, "stale": 0}
+    dropped = {"error": start["dropped_error"], "stale": start["dropped_stale"]}
     errors = []
     # Batches take groups in launch order: completion order would train every step on the groups
     # that happened to finish first (short responses) and push long ones to later, staler steps.
-    done, next_gid = {}, 0
-    totals0, t_prev = _engine_totals(engines), t_start
-    for step in range(cfg.num_steps):
+    done, next_gid = {}, start["next_gid"]
+    totals0, t_prev = _engine_totals(engines), time.perf_counter()
+    for step in range(first, cfg.num_steps):
         t_wait = time.perf_counter()
         batch = []
         while len(batch) < G:
@@ -174,7 +188,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         if (step + 1) % cfg.dump_every == 0:
             dump(step + 1, samples)
         metrics = await loop.run_in_executor(train_thread, train, batch)
-        if step == 0:
+        if step == first:
             metrics["train/warmup_s"] = await warmup
         for _ in batch:
             capacity.release()
@@ -183,6 +197,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         decode_s, extend_s, decode_tokens, row_steps, extend_tokens, decode_calls, *_ = totals - totals0
         evictions = totals[6:]
         metrics.update(summarize(samples))
+        metrics.update(env.stats())
         metrics.update({
             "step": step + 1,
             "version": trainer.version,
