@@ -183,6 +183,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         decode_s, extend_s, decode_tokens, row_steps, extend_tokens, decode_calls, *_ = totals - totals0
         evictions = totals[6:]
         metrics.update(summarize(samples))
+        metrics.update(env.stats())
         metrics.update({
             "step": step + 1,
             "version": trainer.version,

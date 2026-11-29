@@ -41,6 +41,9 @@ class ParityEnv:
     async def step(self, task, turn, turn_index):
         return None
 
+    def stats(self):
+        return {}
+
     async def reward(self, task, sample):
         return float(sum(sample.tokens) % 2 == 0)
 
