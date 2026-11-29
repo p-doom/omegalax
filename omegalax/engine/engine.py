@@ -47,6 +47,9 @@ class EngineConfig:
     page_size: int = 64
     extend_rows: int = 128
     spare_work: int = 132
+    # Bytes (in the engine's dtypes) a weight push moves between blocks; one bucket's pieces are
+    # what a push holds on the trainer's devices. 0 blocks after every leaf.
+    push_bucket_bytes: int = 512 << 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -169,66 +172,118 @@ def _crosses(x, sharding: NamedSharding) -> bool:
 
 
 def _put(x, sharding: NamedSharding, dtype) -> jax.Array:
-    """``x`` as ``dtype`` on ``sharding``, device to device. ``jax.device_put`` goes through the
-    host when no shard of ``x`` has a target shard's exact index, e.g. FSDP-sharded or replicated
-    trainer arrays onto TP-sharded engine leaves on other devices. Here each target shard is
-    assembled from pieces: the overlap of every source shard holding part of it, cut and cast on
-    that shard's device and copied to the target device. Where several source shards hold the
-    same part (replicas), the one at the target device's id modulo their count serves it, so
-    pushes to several engines spread over the source devices."""
-    if not isinstance(x, jax.Array):
-        return jax.device_put(np.asarray(x, dtype), sharding)
-    if x.sharding.device_set == sharding.device_set:
-        with jax.set_mesh(x.sharding.mesh):
-            x = x.astype(dtype)
-        return jax.device_put(x, sharding)
-    shards = []
-    for device, index in sharding.addressable_devices_indices_map(x.shape).items():
-        want = tuple(i.indices(n)[:2] for i, n in zip(index, x.shape))
-        parts = {}  # overlap with the target shard -> source shards holding it
-        for s in x.addressable_shards:
-            have = tuple(i.indices(n)[:2] for i, n in zip(s.index, x.shape))
-            part = tuple((max(h0, w0), min(h1, w1)) for (h0, h1), (w0, w1) in zip(have, want))
-            if all(a < b for a, b in part):
-                parts.setdefault(part, []).append((s, have))
-        pieces = []
-        for part, holders in parts.items():
-            s, have = holders[device.id % len(holders)]
-            cut = tuple((a - h0, b - h0) for (a, b), (h0, _) in zip(part, have))
-            with jax.set_mesh(jax.sharding.Mesh(np.array([s.device]), ("d",))):
-                piece = _cut(s.data, cut, jnp.dtype(dtype))
-            offset = tuple(a - w0 for (a, _), (w0, _) in zip(part, want))
-            pieces.append((jax.device_put(piece, device), offset))
-        shape = tuple(b - a for a, b in want)
-        if len(pieces) == 1 and pieces[0][0].shape == shape:
-            shards.append(pieces[0][0])
-            continue
-        with jax.set_mesh(jax.sharding.Mesh(np.array([device]), ("d",))):
-            shards.append(
-                _assemble(tuple(p for p, _ in pieces), shape, tuple(o for _, o in pieces))
-            )
-    return jax.make_array_from_single_device_arrays(x.shape, sharding, shards)
+    """One leaf through ``_put_many``."""
+    return _put_many([x], [sharding], [dtype], 0)[0]
 
 
-def _cut(x: jax.Array, cut: tuple, dtype) -> jax.Array:
-    """``x[cut]`` (pairs of start, stop) as ``dtype``; ``x`` itself if that changes nothing."""
-    if x.dtype == dtype and all((a, b) == (0, n) for (a, b), n in zip(cut, x.shape)):
-        return x
-    return _cut_jit(x, cut, dtype)
+def _put_many(xs: list, shardings: list, dtypes: list, bucket_bytes: int) -> list[jax.Array]:
+    """``xs`` as ``dtypes`` on ``shardings``, device to device. ``jax.device_put`` goes through the
+    host when no shard of an array has a target shard's exact index, e.g. FSDP-sharded or
+    replicated trainer arrays onto TP-sharded engine leaves on other devices. Here each target
+    shard is assembled from pieces: the overlap of every source shard holding part of it, cut and
+    cast on that shard's device and copied to the target device. Where several source shards hold
+    the same part (replicas), the one at the target device's id modulo their count serves it, so
+    pushes to several engines spread over the source devices.
 
-
-@functools.partial(jax.jit, static_argnums=(1, 2))
-def _cut_jit(x, cut, dtype):
-    return x[tuple(slice(a, b) for a, b in cut)].astype(dtype)
-
-
-@functools.partial(jax.jit, static_argnums=(1, 2))
-def _assemble(pieces, shape, offsets):
-    """One array of ``shape`` from ``pieces`` placed at ``offsets``, which tile it."""
-    out = jnp.zeros(shape, pieces[0].dtype)
-    for piece, offset in zip(pieces, offsets):
-        out = jax.lax.dynamic_update_slice(out, piece, offset)
+    Leaves go in buckets of at least ``bucket_bytes`` (in the target dtype): per bucket one
+    cut-and-cast program per source device, one batched copy per target device and one assembly
+    program per target device, so dispatch costs per bucket, not per piece. Each bucket completes
+    before the next starts, so the source devices hold at most one bucket's pieces."""
+    out = [None] * len(xs)
+    bucket, size = [], 0
+    for i, (x, sharding, dtype) in enumerate(zip(xs, shardings, dtypes)):
+        if not isinstance(x, jax.Array):
+            out[i] = jax.device_put(np.asarray(x, dtype), sharding)
+        elif x.sharding.device_set == sharding.device_set:
+            with jax.set_mesh(x.sharding.mesh):
+                out[i] = jax.device_put(x.astype(dtype), sharding)
+        else:
+            bucket.append(i)
+            size += x.size * jnp.dtype(dtype).itemsize
+            if size >= bucket_bytes:
+                _put_bucket(bucket, xs, shardings, dtypes, out)
+                bucket, size = [], 0
+    if bucket:
+        _put_bucket(bucket, xs, shardings, dtypes, out)
     return out
+
+
+def _put_bucket(leaves: list[int], xs, shardings, dtypes, out) -> None:
+    cuts = collections.defaultdict(list)  # source device -> (array, cut, dtype, piece key)
+    plan = {}  # (leaf, target device) -> (shard shape, [(piece key, offset)])
+    pieces = {}
+    for i in leaves:
+        x, dtype = xs[i], jnp.dtype(dtypes[i])
+        for device, index in shardings[i].addressable_devices_indices_map(x.shape).items():
+            want = tuple(r.indices(n)[:2] for r, n in zip(index, x.shape))
+            parts = {}  # overlap with the target shard -> source shards holding it
+            for s in x.addressable_shards:
+                have = tuple(r.indices(n)[:2] for r, n in zip(s.index, x.shape))
+                part = tuple((max(h0, w0), min(h1, w1)) for (h0, h1), (w0, w1) in zip(have, want))
+                if all(a < b for a, b in part):
+                    parts.setdefault(part, []).append((s, have))
+            entries = []
+            for part, holders in parts.items():
+                s, have = holders[device.id % len(holders)]
+                cut = tuple((a - h0, b - h0) for (a, b), (h0, _) in zip(part, have))
+                key = (i, device.id, part)
+                if s.data.dtype == dtype and all((a, b) == (0, n) for (a, b), n in zip(cut, s.data.shape)):
+                    pieces[key] = s.data
+                else:
+                    cuts[s.device].append((s.data, cut, dtype, key))
+                entries.append((key, tuple(a - w0 for (a, _), (w0, _) in zip(part, want))))
+            plan[(i, device)] = (tuple(b - a for a, b in want), entries)
+    for device, items in cuts.items():
+        # A one-device array may only be computed on under no mesh or a mesh of its device.
+        with jax.set_mesh(jax.sharding.Mesh(np.array([device]), ("d",))):
+            cut = _cut_many(tuple(a for a, *_ in items), tuple((c, d) for _, c, d, _ in items))
+        pieces.update(zip((k for *_, k in items), cut))
+    targets = collections.defaultdict(list)
+    for (i, device), (_, entries) in plan.items():
+        targets[device] += [k for k, _ in entries]
+    for device, keys in targets.items():
+        pieces.update(zip(keys, jax.device_put([pieces[k] for k in keys], device)))
+    shards = {}
+    for device in targets:
+        tiled = [(i, shape, e) for (i, d), (shape, e) in plan.items() if d == device]
+        whole = [t for t in tiled if len(t[2]) == 1 and pieces[t[2][0][0]].shape == t[1]]
+        for i, _, e in whole:
+            shards[(i, device)] = pieces[e[0][0]]
+        tiled = [t for t in tiled if t not in whole]
+        if tiled:
+            with jax.set_mesh(jax.sharding.Mesh(np.array([device]), ("d",))):
+                built = _assemble_many(
+                    tuple(tuple(pieces[k] for k, _ in e) for _, _, e in tiled),
+                    tuple(shape for _, shape, _ in tiled),
+                    tuple(tuple(o for _, o in e) for _, _, e in tiled),
+                )
+            shards.update(zip(((i, device) for i, _, _ in tiled), built))
+    for i in leaves:
+        devices = shardings[i].addressable_devices_indices_map(xs[i].shape)
+        out[i] = jax.make_array_from_single_device_arrays(
+            xs[i].shape, shardings[i], [shards[(i, d)] for d in devices]
+        )
+    jax.block_until_ready([out[i] for i in leaves])
+
+
+@functools.partial(jax.jit, static_argnums=(1,))
+def _cut_many(xs, cuts):
+    """Each ``x[cut]`` (pairs of start, stop) as its dtype."""
+    return tuple(
+        x[tuple(slice(a, b) for a, b in cut)].astype(dtype) for x, (cut, dtype) in zip(xs, cuts)
+    )
+
+
+@functools.partial(jax.jit, static_argnums=(1, 2))
+def _assemble_many(pieces, shapes, offsets):
+    """For each shard, one array of its shape from its pieces placed at its offsets."""
+    out = []
+    for ps, shape, offs in zip(pieces, shapes, offsets):
+        shard = jnp.zeros(shape, ps[0].dtype)
+        for piece, offset in zip(ps, offs):
+            shard = jax.lax.dynamic_update_slice(shard, piece, offset)
+        out.append(shard)
+    return tuple(out)
 
 
 def _layers(model: nnx.Module):
@@ -554,14 +609,22 @@ class Engine:
         t0 = time.perf_counter()
         abstract = jax.tree.leaves(self._abstract)
         received, moved = {}, collections.Counter()
-        # One leaf at a time, so the source devices hold at most one leaf's pieces in flight.
+        order, xs = [], []
         for path, x in jax.tree_util.tree_flatten_with_path(params)[0]:
             i = self._index.get(_key(path))
             if i is None or x.shape != abstract[i].shape:
                 raise ValueError(f"{jax.tree_util.keystr(path)}: not a model leaf of this shape")
             via = "p2p" if _crosses(x, abstract[i].sharding) else "local"
             moved[f"{via}_bytes"] += x.size * jnp.dtype(abstract[i].dtype).itemsize
-            received[i] = jax.block_until_ready(_put(x, abstract[i].sharding, abstract[i].dtype))
+            order.append(i)
+            xs.append(x)
+        placed = _put_many(
+            xs,
+            [abstract[i].sharding for i in order],
+            [abstract[i].dtype for i in order],
+            self.cfg.push_bucket_bytes,
+        )
+        received = dict(zip(order, placed))
         t1 = time.perf_counter()
         # The old leaves go before the new ones materialize, once the decode call in flight, which
         # reads them, is done: a push then needs the received params plus one inference state.
