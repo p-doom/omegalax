@@ -31,6 +31,7 @@ from omegalax.models.kv_cache import EXTEND_TILE
 from omegalax.models.qwen3_5.cache import LinearExtend
 from omegalax.models.qwen3_5.deltanet import CHUNK_SIZE as _DELTANET_CHUNK
 from omegalax.models.qwen3_5.deltanet import GatedDeltaNet
+from omegalax.trainers.lora import LoRALinear
 
 
 @dataclasses.dataclass(frozen=True)
@@ -134,8 +135,10 @@ def _inference_layout(model: nnx.Module, state: nnx.State, tp: int) -> list:
     or a tied embedding): it keeps its storage dtype because the trainer's loss multiplies it
     directly. A tied table's lookup casts the gathered rows, so it equals a compute-dtype
     table's lookup bit for bit. A DeltaNet layer's
-    ``in_proj_qkv`` kernel (columns) and ``conv_weight`` (rows) are reordered to
-    ``_qkv_shard_order`` along ``axis``, the layout ``GatedDeltaNet._cached`` expects.
+    ``in_proj_qkv`` output channels (its kernel's columns, and its LoRA ``lora_B``'s when it is
+    adapted) and ``conv_weight`` (rows) are reordered to ``_qkv_shard_order`` along ``axis``, the
+    layout ``GatedDeltaNet._cached`` expects. LoRA adapters keep their dtype: the forward adds
+    them unmerged, as the trainer's ``LoRALinear`` does.
     """
     dtypes, orders = {}, {}
     for path, m in nnx.iter_modules(model):
@@ -145,7 +148,11 @@ def _inference_layout(model: nnx.Module, state: nnx.State, tp: int) -> list:
             dtypes[(*path, "embedding")] = m.dtype
         elif isinstance(m, GatedDeltaNet):
             order = _qkv_shard_order(m, tp)
-            orders[(*path, "in_proj_qkv", "kernel")] = (1, order)
+            if isinstance(m.in_proj_qkv, LoRALinear):
+                orders[(*path, "in_proj_qkv", "base", "kernel")] = (1, order)
+                orders[(*path, "in_proj_qkv", "lora_B")] = (1, order)
+            else:
+                orders[(*path, "in_proj_qkv", "kernel")] = (1, order)
             orders[(*path, "conv_weight")] = (0, order)
     layout = []
     for path, x in jax.tree_util.tree_leaves_with_path(state):

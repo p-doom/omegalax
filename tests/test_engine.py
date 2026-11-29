@@ -30,6 +30,7 @@ from omegalax.models.qwen3.loader import create_qwen3_from_safetensors
 from omegalax.models.qwen3_5.loader import create_qwen3_5_from_safetensors
 from omegalax.models.qwen3_5.model import Qwen3_5ForCausalLM
 from omegalax.models.sharding_runtime import _finalize_q_shardings
+from omegalax.trainers.lora import DEFAULT_TARGET_MODULES, LoRAParam, inject_lora
 from tests.real_weights import requires_real_weights
 
 torch.backends.cuda.matmul.allow_tf32 = False
@@ -96,11 +97,33 @@ def _engine(model, cfg, mesh=None):
         return pool.submit(build).result()
 
 
+# The trainer's LoRA on every attention, MLP and DeltaNet projection.
+LORA_TARGETS = DEFAULT_TARGET_MODULES + ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj")
+
+
+def _adapters(model, seed: int) -> dict:
+    """Random non-zero LoRA adapters for ``model``, replicated on its mesh (as a pure dict)."""
+    mesh = jax.tree.leaves(nnx.state(model))[0].sharding.mesh
+    pure = nnx.to_pure_dict(nnx.state(model, LoRAParam))
+    paths, treedef = jax.tree_util.tree_flatten_with_path(pure)
+    keys = jax.random.split(jax.random.key(seed), len(paths))
+    replicated = NamedSharding(mesh, P())
+
+    def draw(path, x, key):
+        # lora_A (d_in, r) like the trainer's init; lora_B (r, d_out) a tenth of that scale.
+        scale = x.shape[0] ** -0.5 * (0.1 if path[-1].key == "lora_B" else 1.0)
+        return jax.device_put(scale * jax.random.normal(key, x.shape, x.dtype), replicated)
+
+    return jax.tree.unflatten(treedef, [draw(p, x, k) for (p, x), k in zip(paths, keys)])
+
+
 class _EngineTest:
-    """Runs with tensor parallelism over all visible devices; each class covers one TP size."""
+    """Runs with tensor parallelism over all visible devices; each class covers one TP size.
+    LoRA classes adapt the model with the trainer's LoRA, non-zero adapters and all."""
 
     MODEL_ID: str
     TP = 1
+    LORA = False
 
     @classmethod
     def setUpClass(cls):
@@ -109,6 +132,9 @@ class _EngineTest:
         cls.path = snapshot_download(cls.MODEL_ID)
         cls.tok = AutoTokenizer.from_pretrained(cls.path)
         cls.model = cls.load(cls.path, cls.TP)
+        if cls.LORA:
+            inject_lora(cls.model, r=16, alpha=32, rngs=nnx.Rngs(0), target_modules=LORA_TARGETS)
+            nnx.update(cls.model, _adapters(cls.model, seed=0))
         eos = cls.tok.convert_tokens_to_ids("<|im_end|>")
         end = cls.tok.convert_tokens_to_ids("<|endoftext|>")
         cls.cfg = EngineConfig(
@@ -270,7 +296,37 @@ class _EngineTest:
         for sid in seqs:
             self.engine.release(sid)
 
+    def test_adapter_push_no_recompile(self):
+        """Adapter-only pushes compile nothing, and the engine then follows the new adapters."""
+        if not self.LORA:
+            self.skipTest("LoRA classes only")
+        old = nnx.to_pure_dict(nnx.state(self.model, LoRAParam))
+        self.engine.update_weights(_adapters(self.model, seed=1), version=1).result()
+        new = _adapters(self.model, seed=2)
+        jax.block_until_ready(new)
+        counter = _CompileLog()
+        logging.getLogger("jax").addHandler(counter)
+        jax.config.update("jax_log_compiles", True)
+        try:
+            done = self.engine.update_weights(new, version=2).result()
+            seqs, scored = self._rollouts(np.random.default_rng(5), turns=1)
+        finally:
+            jax.config.update("jax_log_compiles", False)
+            logging.getLogger("jax").removeHandler(counter)
+        print("adapter push", done)
+        self.assertEqual(counter.compiles, [])
+        new_errs = self._logp_errors(seqs, scored)
+        self._assert_logp_close(new_errs)
+        self.engine.update_weights(old, version=0).result()
+        old_errs = self._logp_errors(seqs, scored)
+        print(f"same tokens under the old adapters: mean |dlogp| {old_errs.mean():.3f}")
+        self.assertGreater(old_errs.mean(), 5 * new_errs.mean())
+        for sid in seqs:
+            self.engine.release(sid)
+
     def test_greedy_matches_hf_until_near_tie(self):
+        if self.LORA:
+            self.skipTest("HF has no adapters")
         hf = self.HF_CLASS.from_pretrained(self.path, dtype=torch.float32).cuda().eval()
         rng = np.random.default_rng(2)
         for text in PROMPTS:
@@ -836,6 +892,19 @@ class Qwen3_5EngineTest(_EngineTest, absltest.TestCase):
     MODEL_ID = "Qwen/Qwen3.5-0.8B"
     HF_CLASS = Qwen3_5ForConditionalGeneration
     load = staticmethod(_qwen3_5_causal_lm)
+
+
+class Qwen3_5LoRAEngineTest(Qwen3_5EngineTest):
+    LORA = True
+
+
+class Qwen3_5LoRATP2EngineTest(Qwen3_5LoRAEngineTest):
+    TP = 2
+
+
+class Qwen3_5LoRATP4EngineTest(Qwen3_5LoRAEngineTest):
+    TP = 4
+    MODEL_ID = "Qwen/Qwen3.5-4B"  # 0.8B has 2 KV heads.
 
 
 class Qwen3_5TP2EngineTest(Qwen3_5EngineTest):
