@@ -667,17 +667,21 @@ class WeightPushTest(absltest.TestCase):
         )
         engine.start()
         del model
-        keys = iter(jax.random.split(jax.random.key(1), 2 * len(jax.tree.leaves(specs))))
+        leaves, treedef = jax.tree.flatten(specs)
         replicated = NamedSharding(trainer, P())
-        normal = lambda s: jax.jit(
-            lambda k: jax.random.normal(k, s.shape, s.dtype), out_shardings=replicated
-        )(next(keys))
+        normal = lambda s, key: jax.jit(
+            lambda: jax.random.normal(jax.random.key(key), s.shape, s.dtype),
+            out_shardings=replicated,
+        )()
         seconds = []
         # Fresh arrays per push, as RL's: jax.device_put reuses a host copy it made of an array
         # before. The first push compiles the per-shard slices.
         for version in (1, 2):
             with jax.set_mesh(trainer):
-                params = jax.block_until_ready(jax.tree.map(normal, specs))
+                params = jax.tree.unflatten(
+                    treedef, [normal(s, version * len(leaves) + i) for i, s in enumerate(leaves)]
+                )
+            jax.block_until_ready(params)
             t = time.perf_counter()
             engine.update_weights(params, version).result()
             jax.block_until_ready(engine._state)
