@@ -630,10 +630,73 @@ class PoolSizingTest(absltest.TestCase):
         engine.stop()
 
 
+class InPlacePushTest(absltest.TestCase):
+    """A push writes every leaf into its live buffer (donated), bitwise the cast of the pushed
+    params, and no decode call is dispatched while it runs: all leaves change version between
+    the same two decode calls."""
+
+    def test_push_writes_in_place(self):
+        if jax.device_count() != 1:
+            self.skipTest("single-device test")
+        model = _smoke_model()
+        cfg = EngineConfig(
+            num_pages=64,
+            max_context=1024,
+            decode_steps=8,
+            decode_buckets=(4,),
+            extend_buckets=(256,),
+            eos_token_ids=(0,),
+            pad_id=1,
+            max_group=4,
+            max_sessions=8,
+            push_bucket_bytes=1 << 20,
+        )
+        engine = _engine(model, cfg)
+        inside, overlaps = [False], []
+        set_weights, decode_call = engine._set_weights, engine._decode_call
+
+        def set_weights_spy(*args):
+            inside[0] = True
+            try:
+                return set_weights(*args)
+            finally:
+                inside[0] = False
+
+        def decode_call_spy(*args):
+            overlaps.append(inside[0])
+            return decode_call(*args)
+
+        engine._set_weights, engine._decode_call = set_weights_spy, decode_call_spy
+        engine.start()
+        rng = np.random.default_rng(0)
+        prompt = rng.integers(10, 1000, 50).tolist()
+        decoding = engine.generate(
+            Request(prompt, _keys(rng, 4), [600] * 4, [1.0] * 4, stop_at_eos=False)
+        )
+        params = nnx.to_pure_dict(nnx.state(model))
+        for version in (1, 2, 3):
+            old = list(engine._state)
+            buffers = [x.unsafe_buffer_pointer() for x in old]
+            pushed = jax.tree.map(lambda x: x * (1.0 + 0.01 * version), params)
+            engine.update_weights(pushed, version).result()
+            self.assertTrue(all(x.is_deleted() for x in old))
+            self.assertEqual([x.unsafe_buffer_pointer() for x in engine._state], buffers)
+        for f in decoding:
+            f.result()
+        abstract = jax.tree.leaves(engine._abstract)
+        for path, x in jax.tree_util.tree_flatten_with_path(pushed)[0]:
+            i = engine._index[_key(path)]
+            want = engine._to_inference[i](_put(x, abstract[i].sharding, abstract[i].dtype))
+            self.assertTrue(bool(jnp.array_equal(engine._state[i], want)))
+        engine.stop()
+        self.assertGreater(len(overlaps), 0)
+        self.assertFalse(any(overlaps))
+
+
 class PeakMemoryTest(absltest.TestCase):
-    """A weight push frees the old inference state before the new one materializes: device
-    memory peaks at what is live before the push (the received params and the old state), not
-    one more inference state on top (9B at TP1 ran out of memory there)."""
+    """A weight push writes into the live buffers: device memory peaks at what is live before
+    the push (the received params and the state), not one more inference state on top (9B at TP1
+    ran out of memory there)."""
 
     def test_update_weights_peak(self):
         if jax.device_count() != 1:
@@ -774,7 +837,17 @@ class WeightPushTest(absltest.TestCase):
 
         push(list(engines), 1)  # compiles every engine's cuts and assemblies
         tp2 = push(["tp2"], 2)
+        # The TP1 engine's device holds the inference state and, during a push, one bucket of
+        # received leaves (at most push_bucket_bytes plus the largest leaf), not a second state.
+        engine_device = devices[2]
+        stats = engine_device.memory_stats()
+        lift = stats["peak_bytes_in_use"] - stats["bytes_in_use"] + 2**30
+        lift = jax.device_put(np.zeros(lift, np.uint8), engine_device)
+        engine_before = engine_device.memory_stats()["bytes_in_use"]
         one = push(["tp1a"], 3)
+        engine_grew = engine_device.memory_stats()["peak_bytes_in_use"] - engine_before
+        del lift
+        largest = max(x.nbytes for x in engines["tp1a"]._state)
         # The trainer's params exist before a push: only what the push allocates counts.
         pushed = fresh()
         # Lift what is live on the trainer devices above every earlier peak, so the push's shows.
@@ -826,6 +899,8 @@ class WeightPushTest(absltest.TestCase):
         # the 2 GB embedding, split over both trainer devices); a replicated bfloat16 model
         # would be ~9 GiB per trainer device.
         self.assertLess(max(grew), 2.5 * 2**30)
+        print(f"engine device grew {engine_grew / 2**30:.2f} GiB")
+        self.assertLess(engine_grew, 1.5 * (engine_cfg.push_bucket_bytes + largest))
 
     def test_push_while_decoding(self):
         """RL's 9B layout: FSDP shards on four devices, two TP2 engines on the other four that

@@ -177,38 +177,48 @@ def _put(x, sharding: NamedSharding, dtype) -> jax.Array:
 
 
 def _put_many(xs: list, shardings: list, dtypes: list, bucket_bytes: int) -> list[jax.Array]:
-    """``xs`` as ``dtypes`` on ``shardings``, device to device. ``jax.device_put`` goes through the
-    host when no shard of an array has a target shard's exact index, e.g. FSDP-sharded or
-    replicated trainer arrays onto TP-sharded engine leaves on other devices. Here each target
-    shard is assembled from pieces: the overlap of every source shard holding part of it, cut and
-    cast on that shard's device and copied to the target device. Where several source shards hold
-    the same part (replicas), the one at the target device's id modulo their count serves it, so
-    pushes to several engines spread over the source devices.
+    """All of ``_put_buckets`` as one list."""
+    out = [None] * len(xs)
+    for leaves, placed in _put_buckets(xs, shardings, dtypes, bucket_bytes):
+        for i, y in zip(leaves, placed):
+            out[i] = y
+    return out
+
+
+def _put_buckets(xs: list, shardings: list, dtypes: list, bucket_bytes: int):
+    """Yields ``(indices, arrays)``: ``xs`` as ``dtypes`` on ``shardings``, device to device.
+    ``jax.device_put`` goes through the host when no shard of an array has a target shard's
+    exact index, e.g. FSDP-sharded or replicated trainer arrays onto TP-sharded engine leaves
+    on other devices. Here each target shard is assembled from pieces: the overlap of every
+    source shard holding part of it, cut and cast on that shard's device and copied to the
+    target device. Where several source shards hold the same part (replicas), the one at the
+    target device's id modulo their count serves it, so pushes to several engines spread over
+    the source devices.
 
     Leaves go in buckets of at least ``bucket_bytes`` (in the target dtype): per bucket one
     cut-and-cast program per source device, one batched copy per target device and one assembly
-    program per target device, so dispatch costs per bucket, not per piece. Each bucket completes
-    before the next starts, so the source devices hold at most one bucket's pieces."""
-    out = [None] * len(xs)
+    program per target device, so dispatch costs per bucket, not per piece. Each bucket
+    completes before it is yielded, so the source devices hold at most one bucket's pieces.
+    Leaves on the target's devices already, or on the host, come one at a time."""
     bucket, size = [], 0
     for i, (x, sharding, dtype) in enumerate(zip(xs, shardings, dtypes)):
         if not isinstance(x, jax.Array):
-            out[i] = jax.device_put(np.asarray(x, dtype), sharding)
+            yield [i], [jax.device_put(np.asarray(x, dtype), sharding)]
         elif x.sharding.device_set == sharding.device_set:
             with jax.set_mesh(x.sharding.mesh):
-                out[i] = jax.device_put(x.astype(dtype), sharding)
+                y = jax.device_put(x.astype(dtype), sharding)
+            yield [i], [y]
         else:
             bucket.append(i)
             size += x.size * jnp.dtype(dtype).itemsize
             if size >= bucket_bytes:
-                _put_bucket(bucket, xs, shardings, dtypes, out)
+                yield bucket, _put_bucket(bucket, xs, shardings, dtypes)
                 bucket, size = [], 0
     if bucket:
-        _put_bucket(bucket, xs, shardings, dtypes, out)
-    return out
+        yield bucket, _put_bucket(bucket, xs, shardings, dtypes)
 
 
-def _put_bucket(leaves: list[int], xs, shardings, dtypes, out) -> None:
+def _put_bucket(leaves: list[int], xs, shardings, dtypes) -> list[jax.Array]:
     cuts = collections.defaultdict(list)  # source device -> (array, cut, dtype, piece key)
     plan = {}  # (leaf, target device) -> (shard shape, [(piece key, offset)])
     pieces = {}
@@ -258,12 +268,15 @@ def _put_bucket(leaves: list[int], xs, shardings, dtypes, out) -> None:
                     tuple(tuple(o for _, o in e) for _, _, e in tiled),
                 )
             shards.update(zip(((i, device) for i, _, _ in tiled), built))
+    out = []
     for i in leaves:
         devices = shardings[i].addressable_devices_indices_map(xs[i].shape)
-        out[i] = jax.make_array_from_single_device_arrays(
-            xs[i].shape, shardings[i], [shards[(i, d)] for d in devices]
+        out.append(
+            jax.make_array_from_single_device_arrays(
+                xs[i].shape, shardings[i], [shards[(i, d)] for d in devices]
+            )
         )
-    jax.block_until_ready([out[i] for i in leaves])
+    return jax.block_until_ready(out)
 
 
 @functools.partial(jax.jit, static_argnums=(1,))
@@ -377,7 +390,7 @@ class Engine:
         paths = jax.tree_util.tree_flatten_with_path(self._abstract)[0]
         self._index = {_key(path): i for i, (path, _) in enumerate(paths)}
         executables = {}
-        self._to_inference = []
+        self._to_inference, self._write = [], []
         with jax.set_mesh(self._mesh):
             for (_, a), (d, axis, order) in zip(paths, layout):
                 sig = (a.shape, a.dtype, a.sharding, d, axis, None if order is None else bytes(order))
@@ -386,8 +399,12 @@ class Engine:
                         cast = lambda x, d=d: x.astype(d)
                     else:
                         cast = lambda x, d=d, axis=axis, order=order: _reorder(x.astype(d), axis, order)
-                    executables[sig] = jax.jit(cast).lower(a).compile()
-                self._to_inference.append(executables[sig])
+                    to_inference = jax.jit(cast).lower(a).compile()
+                    # A push writes the cast leaf into the old one's buffer (donated), in place.
+                    write = jax.jit(lambda old, x, cast=cast: cast(x), donate_argnums=0)
+                    executables[sig] = to_inference, write.lower(to_inference.out_info, a).compile()
+                self._to_inference.append(executables[sig][0])
+                self._write.append(executables[sig][1])
         # Score runs the trainer forward, which needs the trainer's channel order back.
         self._reordered = [i for i, (_, _, order) in enumerate(layout) if order is not None]
         self._to_trainer_order = jax.jit(
@@ -613,9 +630,13 @@ class Engine:
             self._command = cmd = ()
 
     def _set_weights(self, params: dict, version: int, submitted: float) -> dict:
+        """Receives ``params`` bucket by bucket and writes each leaf into its live buffer in place:
+        a push holds one bucket beside the inference state, not a second copy of it. The engine
+        thread dispatches no decode call meanwhile, so every leaf changes version between the same
+        two decode calls."""
         t0 = time.perf_counter()
         abstract = jax.tree.leaves(self._abstract)
-        received, moved = {}, collections.Counter()
+        moved = collections.Counter()
         order, xs = [], []
         for path, x in jax.tree_util.tree_flatten_with_path(params)[0]:
             i = self._index.get(_key(path))
@@ -625,26 +646,30 @@ class Engine:
             moved[f"{via}_bytes"] += x.size * jnp.dtype(abstract[i].dtype).itemsize
             order.append(i)
             xs.append(x)
-        placed = _put_many(
+        buckets = _put_buckets(
             xs,
             [abstract[i].sharding for i in order],
             [abstract[i].dtype for i in order],
             self.cfg.push_bucket_bytes,
         )
-        received = dict(zip(order, placed))
+        wait_s = 0.0
+        waited = False
+        for leaves, placed in buckets:
+            if not waited:
+                # The first bucket travels while the decode call in flight runs; it reads the
+                # live buffers, so the first write waits for it.
+                t = time.perf_counter()
+                jax.block_until_ready([call.out for call in self._inflight])
+                wait_s, waited = time.perf_counter() - t, True
+            for k, x in zip(leaves, placed):
+                i = order[k]
+                self._state[i] = self._write[i](self._state[i], x)
         t1 = time.perf_counter()
-        # The old leaves go before the new ones materialize, once the decode call in flight, which
-        # reads them, is done: a push then needs the received params plus one inference state.
-        jax.block_until_ready([call.out for call in self._inflight])
-        t2 = time.perf_counter()
-        for i, x in received.items():
-            self._state[i].delete()
-            self._state[i] = self._to_inference[i](x)
-        jax.block_until_ready([self._state[i] for i in received])
+        jax.block_until_ready([self._state[i] for i in order])
         self._version = version
         return dict(
-            version=version, leaves=len(received), queue_s=t0 - submitted, put_s=t1 - t0,
-            wait_s=t2 - t1, cast_s=time.perf_counter() - t2, **moved,
+            version=version, leaves=len(order), queue_s=t0 - submitted, put_s=t1 - t0 - wait_s,
+            wait_s=wait_s, cast_s=time.perf_counter() - t1, **moved,
         )
 
     def _new_session(self, tokens: list[int]) -> _Session:
