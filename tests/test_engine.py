@@ -508,6 +508,9 @@ class OverlapTest(absltest.TestCase):
         tail = K * (stats["decode_rows"] - stats["decode_masked_rows"]) - stats["decode_tokens"]
         self.assertGreaterEqual(pad, 0)
         self.assertGreaterEqual(tail, 0)
+        # Sessions per call split into decoding rows, turns waiting for an extend, and idle.
+        self.assertGreaterEqual(stats["decode_turns"], stats["decode_rows"])
+        self.assertGreaterEqual(stats["decode_sessions"], stats["decode_turns"])
         self.assertLess(errs.mean(), LOGP_MEAN)
         self.assertLess(np.quantile(errs, 0.999), LOGP_P999)
 

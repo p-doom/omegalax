@@ -861,6 +861,10 @@ class Engine:
         self.stats["decode_calls"] += 1
         self.stats["decode_row_steps"] += K * B
         self.stats["decode_rows"] += len(rows)
+        # Per call: sessions with a turn (decoding, or waiting for an extend) and all sessions
+        # (the rest are between turns, i.e. waiting for the client).
+        self.stats["decode_turns"] += sum(s.turn is not None for s in self._sessions.values())
+        self.stats["decode_sessions"] += len(self._sessions)
         return True
 
     def _process_decode(self) -> None:
