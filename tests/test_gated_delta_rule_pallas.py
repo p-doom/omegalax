@@ -9,6 +9,7 @@ fp32 then casts to the input dtype, matching the reference.
 from __future__ import annotations
 
 import os
+import unittest
 
 os.environ.setdefault("JAX_PLATFORMS", "cuda")
 
@@ -23,6 +24,11 @@ from omegalax.models.qwen3_5.kernels.pallas_triton import (
 from omegalax.models.qwen3_5.kernels.xla_reference import (
     chunk_gated_delta_rule_xla,
 )
+
+
+def setUpModule():
+    if jax.default_backend() != "gpu":
+        raise unittest.SkipTest("GPU kernels")
 
 
 def _make_inputs(B, T, H, A, U, dtype=jnp.bfloat16, seed=0):

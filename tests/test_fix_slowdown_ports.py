@@ -17,6 +17,7 @@ Requires GPU with cuDNN (head_dim=64 used to satisfy the cuDNN kernel).
 from __future__ import annotations
 
 import os
+import unittest
 
 os.environ.setdefault("JAX_PLATFORMS", "cuda")
 
@@ -34,6 +35,11 @@ from omegalax.models.qwen3_5.config import Qwen3_5Config, Qwen3_5TextConfig, Qwe
 from omegalax.models.qwen3_5.model import Qwen3_5ForConditionalGeneration
 from omegalax.models.qwen3_5.vision import _cudnn_packed_vision_attention
 from omegalax.models.sharding_runtime import set_attn_backend
+
+
+def setUpModule():
+    if jax.default_backend() != "gpu":
+        raise unittest.SkipTest("GPU kernels")
 
 
 def _block_diag_reference(
