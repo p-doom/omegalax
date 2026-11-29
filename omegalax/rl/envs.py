@@ -79,7 +79,7 @@ class PythonToolEnv(MathEnv):
         super().__init__(tokenizer, executor, grade_timeout_s, thinking=thinking)
         self.max_turns = max_turns
         self.tool_timeout_s = tool_timeout_s
-        self._seconds, self._timeouts = [], 0
+        self._seconds, self._queued, self._timeouts = [], [], 0
         self.tool_output_chars = tool_output_chars
         self._procs = asyncio.Semaphore(max_tool_procs)
         binds = sorted({os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)})
@@ -131,16 +131,20 @@ class PythonToolEnv(MathEnv):
         return await self.run_python(params["code"])
 
     def stats(self) -> dict[str, float]:
-        seconds, timeouts = np.asarray(self._seconds), self._timeouts
-        self._seconds, self._timeouts = [], 0
+        seconds, queued, timeouts = np.asarray(self._seconds), np.asarray(self._queued), self._timeouts
+        self._seconds, self._queued, self._timeouts = [], [], 0
         if not seconds.size:
             return {"tool/calls": 0}
+        # queue_s: waiting for one of the max_tool_procs execution slots.
         return {"tool/calls": int(seconds.size), "tool/timeouts": timeouts,
-                "tool/seconds_p50": float(np.median(seconds)), "tool/seconds_p99": float(np.quantile(seconds, 0.99))}
+                "tool/seconds_p50": float(np.median(seconds)), "tool/seconds_p99": float(np.quantile(seconds, 0.99)),
+                "tool/queue_s_p99": float(np.quantile(queued, 0.99))}
 
     async def run_python(self, code: str) -> str:
+        queued = time.perf_counter()
         async with self._procs:
             t0 = time.perf_counter()
+            self._queued.append(t0 - queued)
             proc = await asyncio.create_subprocess_exec(
                 *self._cmd, code, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
             )
