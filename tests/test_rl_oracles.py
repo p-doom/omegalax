@@ -62,7 +62,7 @@ class RLOracleTest(absltest.TestCase):
     """Trainer on an FSDP mesh of the first ``TRAINER`` devices, one engine of ``ENGINE_TP`` devices after them."""
 
     MODEL_ID, TRAINER, ENGINE_TP = "Qwen/Qwen3.5-0.8B", 2, 1
-    # The smallest lr whose two steps move the policy >= 20x the engine/trainer mismatch (test_2).
+    # The smallest lr (of 1e-5, 2e-5, 5e-5, 1e-4) at which a stale engine fails O2 with margin (test_2).
     LR = 1e-4
 
     @classmethod
@@ -172,9 +172,9 @@ class RLOracleTest(absltest.TestCase):
             np.abs(np.asarray(s.logprobs)[1 : len(t)] - r)[np.asarray(s.mask)[1 : len(t)] == 1]
             for s, t, r in zip(fresh, scored, old_ref)
         ])
-        print(f"same tokens under the pre-step weights: mean |dlogp| {old_errs.mean():.4f} "
-              f"({old_errs.mean() / new_errs.mean():.0f}x O2) at lr {self.LR:g}")
-        self.assertGreater(old_errs.mean(), 20 * new_errs.mean())
+        print(f"same tokens under the pre-step weights: mean |dlogp| {old_errs.mean():.4f} at lr {self.LR:g}")
+        # An engine left on the pre-step weights must fail O2's mean bound, with margin.
+        self.assertGreater(old_errs.mean(), 3 * LOGP_MEAN)
         self.sync.push(self.trainer.params, self.trainer.version)
 
     def test_3_host_optimizer_matches_device_optimizer(self):
