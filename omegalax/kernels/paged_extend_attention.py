@@ -101,7 +101,7 @@ def paged_extend_attention(
                 slot = lax.rem(kv_step, jnp.array(max_concurrent_steps, kv_step.dtype))
 
                 def compute_qk(acc_ref):
-                    plgpu.wgmma(acc_ref, qo_smem, plgpu.transpose_ref(k_smem.at[slot], (1, 0)))
+                    plgpu.wgmma(acc_ref, qo_smem, k_smem.at[slot].transpose((1, 0)))
                     perform_schedule_barrier()
                     return acc_ref[...]
 
