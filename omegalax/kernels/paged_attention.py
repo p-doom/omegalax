@@ -57,7 +57,8 @@ def _kernel(
         next_page = page_table_ref[n, jnp.minimum(first + i + 1, max_pages - 1)]
         k_SK = k_ref[page]
         v_SK = v_ref[page]
-        s_MS = pl.dot(q_MK, k_SK, trans_b=True) * scale
+        dims = (((1,), (1,)), ((), ()))  # q @ k.T, float32 accumulation (what pl.dot did)
+        s_MS = jax.lax.dot_general(q_MK, k_SK, dims, preferred_element_type=jnp.float32) * scale
         kv_pos_S = (first + i) * page_size + jnp.arange(page_size, dtype=jnp.int32)
         mask_MS = (kv_pos_S[None, :] <= row_pos_M[:, None]) & (kv_pos_S[None, :] < kv_len)
         s_MS = jnp.where(mask_MS, s_MS, -jnp.inf)
@@ -66,7 +67,13 @@ def _kernel(
         alpha_M = jnp.exp(m_M - m_safe_M)
         p_MS = jnp.exp(s_MS - m_safe_M[:, None])
         l_M = l_M * alpha_M + p_MS.sum(axis=1)
-        acc_MK = acc_MK * alpha_M[:, None] + pl.dot(p_MS.astype(v_SK.dtype), v_SK)
+        pv_MK = jax.lax.dot_general(
+            p_MS.astype(v_SK.dtype),
+            v_SK,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        acc_MK = acc_MK * alpha_M[:, None] + pv_MK
         return acc_MK, m_new_M, l_M, next_page
 
     init = (
