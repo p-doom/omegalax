@@ -98,9 +98,13 @@ class WeightSync:
         t0 = time.perf_counter()
         pure = nnx.to_pure_dict(params)
         futures = [engine.update_weights(pure, version) for engine in self.engines]
-        for f in futures:
-            f.result()
-        return {"sync/total_s": time.perf_counter() - t0}
+        metrics = {}
+        for i, f in enumerate(futures):
+            for k, v in f.result().items():
+                if k != "version":
+                    metrics[f"sync/engine{i}/{k}"] = v
+        metrics["sync/total_s"] = time.perf_counter() - t0
+        return metrics
 
     def snapshot(self, params: nnx.State) -> dict:
         """The policy in inference dtypes in host memory, one leaf at a time."""
