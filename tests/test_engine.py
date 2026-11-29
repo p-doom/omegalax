@@ -748,8 +748,8 @@ class WeightPushTest(absltest.TestCase):
             with jax.set_mesh(trainer):
                 return jax.block_until_ready(jax.tree.map(lambda x: x * 1.0, params))
 
-        def push(names, version):
-            pushed = fresh()
+        def push(names, version, pushed=None):
+            pushed = fresh() if pushed is None else pushed
             t = time.perf_counter()
             futures = [engines[k].update_weights(pushed, version) for k in names]
             for f in futures:
@@ -760,6 +760,8 @@ class WeightPushTest(absltest.TestCase):
         push(list(engines), 1)  # compiles every engine's cuts and assemblies
         tp2 = push(["tp2"], 2)
         one = push(["tp1a"], 3)
+        # The trainer's params exist before a push: only what the push allocates counts.
+        pushed = fresh()
         # Lift what is live on the trainer devices above every earlier peak, so the push's shows.
         ballast, before = [], []
         for device in trainer.devices.flat:
@@ -767,7 +769,7 @@ class WeightPushTest(absltest.TestCase):
             n = stats["peak_bytes_in_use"] - stats["bytes_in_use"] + 2**30
             ballast.append(jax.device_put(np.zeros(n, np.uint8), device))
             before.append(device.memory_stats()["bytes_in_use"])
-        both = push(["tp1a", "tp1b"], 4)
+        both = push(["tp1a", "tp1b"], 4, pushed)
         grew = [
             d.memory_stats()["peak_bytes_in_use"] - b for d, b in zip(trainer.devices.flat, before)
         ]
