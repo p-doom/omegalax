@@ -20,19 +20,24 @@ from omegalax.rl.weights import WeightSync
 @dataclasses.dataclass(frozen=True)
 class LoopConfig:
     """A group launches when (i) fewer than ``rollout_groups`` groups are in rollout (generating or in a
-    tool call) and (ii) fewer than ``(max_staleness + 1) * groups_per_step`` groups are untrained, the
+    tool call) and (ii) fewer than ``(untrained_steps + 1) * groups_per_step`` groups are untrained, the
     batch being formed or trained included. The batch at step ``v`` takes every untrained group launched
     while the engines held a version ``<= v - max_staleness`` (due; it waits for them), then completed
     groups in launch order until it holds ``groups_per_step``; groups still in rollout carry over.
     So no trained token is more than ``max_staleness`` versions old, no group is dropped for
     staleness, untrained groups never exceed (ii) and a batch exceeds ``groups_per_step`` only when
     more due groups than that are left. ``max_staleness = 0`` is synchronous: batches are consecutive
-    launch-order runs."""
+    launch-order runs.
+
+    ``untrained_steps <= max_staleness`` bounds the backlog apart from the hard bound: a large
+    ``max_staleness`` keeps long tool calls from becoming due (the trainer waits on due groups), a small
+    ``untrained_steps`` keeps the completed backlog, and so the typical staleness, small."""
 
     num_steps: int
     groups_per_step: int
     rollout_groups: int
     max_staleness: int
+    untrained_steps: int
     rollout: RolloutConfig
     seed: int
     eval_every: int
@@ -41,6 +46,12 @@ class LoopConfig:
     dump_every: int
     save_every: int
     ckpt_every: int
+
+    def __post_init__(self):
+        if not 0 <= self.untrained_steps <= self.max_staleness:
+            raise ValueError(
+                f"untrained_steps={self.untrained_steps} must be in [0, max_staleness={self.max_staleness}]."
+            )
 
 
 # The loop state a run that does not resume starts from.
@@ -122,7 +133,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         await ready.put((gid, result))
 
     def admitted():
-        return sum(load) < cfg.rollout_groups and len(launched) + in_batch < (cfg.max_staleness + 1) * G
+        return sum(load) < cfg.rollout_groups and len(launched) + in_batch < (cfg.untrained_steps + 1) * G
 
     async def produce():
         for gid, task in enumerate(itertools.islice(tasks, start["next_gid"], None), start["next_gid"]):

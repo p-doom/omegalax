@@ -46,6 +46,7 @@ flags.DEFINE_integer("max_response", 8192, "Tokens after the prompt (generated a
 flags.DEFINE_float("temperature", 1.0, "Sampling temperature (no top-p/top-k).")
 flags.DEFINE_integer("rollout_groups", 64, "Groups in rollout (generating or in a tool call) across all engines.")
 flags.DEFINE_integer("max_staleness", 4, "No trained token older than this many versions; 0: synchronous launch-order batches.")
+flags.DEFINE_integer("untrained_steps", 4, "Launch while untrained groups < (this + 1) * groups_per_step; <= max_staleness.")
 flags.DEFINE_float("lr", 1e-6, "Constant learning rate.")
 flags.DEFINE_float("weight_decay", 0.1, "AdamW weight decay (matrices only).")
 flags.DEFINE_float("adam_b1", 0.9, "Adam beta1.")
@@ -105,8 +106,8 @@ def main(argv):
         raise ValueError(f"{nt} trainer + {FLAGS.engine_devices} engine devices (tp={tp}) on {len(devices)} visible.")
     ne = FLAGS.engine_devices // tp
     per_engine = -(-FLAGS.rollout_groups // ne) * FLAGS.group_size + -(-FLAGS.eval_concurrency // ne)
-    if FLAGS.rollout_groups > (FLAGS.max_staleness + 1) * FLAGS.groups_per_step:
-        raise ValueError("rollout_groups cannot exceed (max_staleness + 1) * groups_per_step untrained groups.")
+    if FLAGS.rollout_groups > (FLAGS.untrained_steps + 1) * FLAGS.groups_per_step:
+        raise ValueError("rollout_groups cannot exceed (untrained_steps + 1) * groups_per_step untrained groups.")
     if FLAGS.eval_samples > FLAGS.group_size:
         raise ValueError("eval_samples must not exceed group_size (the engine's max_group).")
     if FLAGS.eval_concurrency < FLAGS.eval_samples * ne:
@@ -224,6 +225,7 @@ def main(argv):
         groups_per_step=FLAGS.groups_per_step,
         rollout_groups=FLAGS.rollout_groups,
         max_staleness=FLAGS.max_staleness,
+        untrained_steps=FLAGS.untrained_steps,
         rollout=RolloutConfig(FLAGS.group_size, FLAGS.max_response, FLAGS.temperature),
         seed=FLAGS.seed,
         eval_every=FLAGS.eval_every,
