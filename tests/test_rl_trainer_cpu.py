@@ -19,7 +19,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from omegalax.models.sharding_runtime import set_attn_backend
 from omegalax.rl.rollout import Sample
-from omegalax.rl.trainer import TrainConfig, Trainer, _linear_dot
+from omegalax.rl.trainer import TrainConfig, Trainer, _linear_dot, _stochastic_round_bf16
 from omegalax.rl.weights import sub_mesh
 from omegalax.text import api as text_api
 
@@ -104,6 +104,44 @@ class LinearDotTest(absltest.TestCase):
         np.testing.assert_allclose(np.asarray(dx, np.float64), dx_ref, rtol=1e-2, atol=1e-2)
 
 
+class FairCastTest(absltest.TestCase):
+    def test_stochastic_rounding_is_unbiased_onto_bfloat16_values(self):
+        x = jnp.asarray(np.random.default_rng(0).normal(size=4096) * 0.02, jnp.float32)
+        draws = jax.vmap(lambda k: _stochastic_round_bf16(x, k))(jax.random.split(jax.random.key(1), 4000))
+        np.testing.assert_array_equal(draws, draws.astype(jnp.bfloat16).astype(jnp.float32))
+        spacing = np.abs(np.asarray(x.astype(jnp.bfloat16), np.float32)) / 128
+        # The mean of 4000 draws lands within 5 standard errors of x (a draw's std <= spacing / 2).
+        self.assertLess(float(np.max(np.abs(np.asarray(draws.mean(0)) - np.asarray(x)) / spacing)), 5 * 0.5 / np.sqrt(4000))
+        exact = x.astype(jnp.bfloat16).astype(jnp.float32)
+        np.testing.assert_array_equal(_stochastic_round_bf16(exact, jax.random.key(2)), exact)
+
+    def test_served_copy_is_bfloat16_and_tracks_the_master(self):
+        with jax.set_mesh(sub_mesh(jax.devices()[:2], 1, 2, 1)):
+            model, cfg = text_api.init_model("qwen3.5-smoke-dense", jax.random.key(0), tp_size=1, fsdp_size=2, dp_size=1)
+        set_attn_backend(model, "xla")
+        trainer = Trainer(model, cfg, TrainConfig(
+            lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
+            eps_low=0.2, eps_high=0.28, tokens_per_microbatch=256, row_tokens=128,
+            logit_tile_tokens=64, pad_id=0, host_optimizer=False,
+        ))
+        rng = np.random.default_rng(0)
+        samples = [Sample(0, rng.integers(1, 100, L).tolist(), 4, [0] * 4 + [1] * (L - 4), [-1.0] * L, [0] * L)
+                   for L in rng.integers(10, 60, 16)]
+        metrics = trainer.step(samples, list(rng.normal(size=16)))
+        self.assertGreater(metrics["train/served_changed_frac"], 0.0)
+        # A Linear kernel or conv weight is the bfloat16 neighbour of its master value; float32-served
+        # leaves (norms, gates, the output head) are the master.
+        names = [jax.tree_util.keystr(k) for k, _ in jax.tree_util.tree_leaves_with_path(trainer.params)]
+        for n, served, master in zip(names, jax.tree.leaves(trainer.params), jax.tree.leaves(trainer.master)):
+            served, master = np.asarray(served), np.asarray(master)
+            if "lm_head" in n or "norm" in n or "A_log" in n or "dt_bias" in n:
+                np.testing.assert_array_equal(served, master, n)
+            else:
+                np.testing.assert_array_equal(served, served.astype(jnp.bfloat16).astype(np.float32), n)
+                self.assertLessEqual(np.max(np.abs(served - master) / (np.abs(master) / 128 + 1e-30)), 1.0, n)
+                self.assertTrue(np.any(served != master), n)
+
+
 class GradientSumTest(absltest.TestCase):
     def test_every_parameter_gradient_is_a_float32_sum(self):
         """Rows of two samples A and B, split unevenly over FSDP-2, give k_A g_A + k_B g_B for every
@@ -133,7 +171,8 @@ class GradientSumTest(absltest.TestCase):
         total = grads([sample(a)] * 20 + [sample(b)] * 12)
         for name, t, ga, gb in zip(names, total, grads([sample(a)]), grads([sample(b)])):
             ref = 20 * ga + 12 * gb
-            self.assertLess(np.abs(t - ref).max() / np.abs(ref).max(), 1e-5, name)
+            # float32 sums land within ~1e-5 (cancelling leaves); a bfloat16 sum anywhere is >= 2e-3.
+            self.assertLess(np.abs(t - ref).max() / np.abs(ref).max(), 1e-4, name)
 
 
 class PackingTest(absltest.TestCase):

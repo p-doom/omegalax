@@ -14,6 +14,7 @@ import optax
 from flax import nnx
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from omegalax.engine.engine import _inference_layout
 from omegalax.models.qwen3_5.deltanet import CHUNK_SIZE
 from omegalax.models.qwen3_5.model import Qwen3_5ForCausalLM
 from omegalax.rl.loss import policy_loss, token_logprobs
@@ -93,6 +94,14 @@ def _linear_dot_general(lhs, rhs, dimension_numbers, precision=None, out_shardin
     return _linear_dot(lhs, rhs, dimension_numbers, out_sharding)
 
 
+def _stochastic_round_bf16(x, key):
+    """float32 ``x`` rounded to a bfloat16 value, up or down with probability proportional to proximity:
+    unbiased, so updates below half a spacing still move the expected weight."""
+    bits = jax.lax.bitcast_convert_type(x, jnp.uint32)
+    noise = jax.random.bits(key, x.shape, jnp.uint32, out_sharding=jax.typeof(x).sharding) & jnp.uint32(0xFFFF)
+    return jax.lax.bitcast_convert_type((bits + noise) & jnp.uint32(0xFFFF0000), jnp.float32)
+
+
 def _cast_inputs_only(args, *, dtype, **_):
     inputs, kernel, bias = args
     return inputs.astype(dtype), kernel, bias
@@ -143,6 +152,31 @@ class Trainer:
             ),
         )
         self._param_shardings = param_shardings
+        # Fair Cast: the policy the engine serves and the loss sees is a stochastic rounding of the
+        # float32 master, for every weight the forward casts to the compute dtype (served Linear
+        # kernels and embeddings, and the DeltaNet conv weight); round-to-nearest drops every update
+        # smaller than half a bfloat16 spacing (|w| / 256), most of them at RL learning rates.
+        names = [jax.tree_util.keystr(k) for k, _ in jax.tree_util.tree_leaves_with_path(self.params)]
+        if model_cfg.dtype not in (jnp.bfloat16, jnp.float32):
+            raise ValueError(f"Stochastic rounding of the served copy is implemented for bfloat16, not {model_cfg.dtype}.")
+        rounded = [
+            model_cfg.dtype == jnp.bfloat16 and (d != jnp.float32 or "['conv_weight']" in n)
+            for (d, _, _), n in zip(_inference_layout(model, nnx.state(model), 1), names)
+        ]
+
+        def serve(master, old, key):
+            """The served copy of ``master``, and the share of rounded weights that differ from ``old``."""
+            leaves = [
+                _stochastic_round_bf16(x, jax.random.fold_in(key, i)) if r else x
+                for i, (x, r) in enumerate(zip(jax.tree.leaves(master), rounded))
+            ]
+            changed = sum(jnp.sum(a != b) for a, b, r in zip(leaves, jax.tree.leaves(old), rounded) if r)
+            return jax.tree.unflatten(jax.tree.structure(master), leaves), changed / max(
+                sum(x.size for x, r in zip(leaves, rounded) if r), 1
+            )
+
+        self._serve = jax.jit(serve, out_shardings=(param_shardings, None))
+        self._serve_key = jax.random.key(0)
         # With host_optimizer the float32 master copy and the Adam moments live in host memory and
         # the update runs on a one-device CPU mesh; the devices keep the params and gradient sum.
         if cfg.host_optimizer:
@@ -153,6 +187,10 @@ class Trainer:
         self.master = jax.device_put(self.params, self._opt_shardings)
         with jax.set_mesh(self._opt_mesh):
             self.opt_state = jax.jit(self.tx.init)(self.master)
+        # The served copy gets its own buffers: the update donates the master, which a device
+        # placement shares with the initial params.
+        with jax.set_mesh(self.mesh):
+            self.params, _ = self._serve(self.params, self.params, jax.random.fold_in(self._serve_key, 0))
         self._zeros = jax.jit(
             lambda p: jax.tree.map(jnp.zeros_like, p), out_shardings=param_shardings
         )
@@ -285,7 +323,9 @@ class Trainer:
             self.master, self.opt_state, grad_norm = self._apply(
                 self.master, self.opt_state, jax.device_put(acc, self._opt_shardings)
             )
-        self.params = jax.device_put(self.master, self._param_shardings)
+        master = jax.device_put(self.master, self._param_shardings)
+        with jax.set_mesh(self.mesh):
+            self.params, changed = self._serve(master, self.params, jax.random.fold_in(self._serve_key, self.version + 1))
         sums = jax.device_get(sums)
         # Per-token |log pi - log mu| on trained tokens, for quantiles and Miles' sample mean.
         per_token, per_sample = [np.zeros(0)], [np.zeros(0)]
@@ -326,6 +366,7 @@ class Trainer:
             "train/fresh_kl_k3": get("fresh_kl_k3") / nf,
             "train/pad_frac": 1.0 - sum(float(np.count_nonzero(mb["segment_ids"])) for mb in mbs) / padded,
             "train/model_tflop": flops / 1e12,
+            "train/served_changed_frac": float(changed),
         }
 
     def logprobs(self, token_lists: Sequence[Sequence[int]]) -> list[np.ndarray]:
