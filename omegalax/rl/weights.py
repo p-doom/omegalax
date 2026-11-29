@@ -109,10 +109,9 @@ class WeightSync:
         t0 = time.perf_counter()
         inference = jax.block_until_ready(self.gather(params))
         t1 = time.perf_counter()
-        futures = [
-            engine.update_weights(jax.device_put(inference, shardings), version)
-            for engine, shardings in zip(self.engines, self.shardings)
-        ]
+        # The engine places each shard device to device; a device_put here would route the
+        # replicated arrays onto a TP engine through the host.
+        futures = [engine.update_weights(inference, version) for engine in self.engines]
         for f in futures:
             f.result()
         return {"sync/gather_s": t1 - t0, "sync/total_s": time.perf_counter() - t0}
