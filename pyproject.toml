@@ -7,13 +7,13 @@ name = "omegalax"
 version = "0.1.0"
 description = "JAX-based VLM training codebase scaffold."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
   "absl-py",
   "array-record",
   "etils",
   "flax>0.12.0",
-  "jax[cuda12]",
+  "jax[cuda12]>=0.12.1",
   "jax-triton",
   "nvidia-cudnn-cu12==9.18.1.3",
   "jaxtyping",
@@ -21,7 +21,7 @@ dependencies = [
   "orbax-checkpoint",
   "Pillow",
   "safetensors",
-  "tokamax @ git+https://github.com/p-doom/tokamax.git@nested-mask", # change after fix has been upstreamed
+  "tokamax @ git+https://github.com/openxla/tokamax.git@d8902faf104e31dc0742a673d1a71a7694ffc557",
   "transformers",
   "triton", 
   "huggingface-hub",
@@ -35,7 +35,8 @@ torch-tests = [
 ]
 
 [tool.uv]
-override-dependencies = ["nvidia-cudnn-cu12==9.18.1.3"]
+# jaxlib's collectives need NCCL >= 2.28 (2.27.5 fails clique init on driver 570).
+override-dependencies = ["nvidia-cudnn-cu12==9.18.1.3", "nvidia-nccl-cu12>=2.28,!=2.28.9"]
 
 [tool.hatch.metadata]
 allow-direct-references = true
@@ -53,7 +54,7 @@ dev = [
 [tool.ruff]
 # Matches the codebase: p99 line length ~107, so 100 avoids gratuitous wrapping.
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 extend-exclude = [".venv", "build", "dist"]
 
 [tool.ruff.format]
