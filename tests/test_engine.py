@@ -204,6 +204,10 @@ class _EngineTest:
         busy = self.engine.generate(
             Request(self._chat(PROMPTS[3]), _keys(rng, 1), [200], [1.0], stop_at_eos=False)
         )
+        # The groups arrive while the busy request decodes, so only their extends are counted.
+        while self.engine.stats["extend_calls"] == 0:
+            time.sleep(0.01)
+        self.engine.stats.clear()
         groups = [
             self.engine.generate(Request(p, _keys(rng, n), [96] * n, [1.0] * n, stop_at_eos=False))
             for p in prompts
@@ -215,8 +219,8 @@ class _EngineTest:
                 seqs[c.session] = prompt + c.tokens
                 scored[c.session] = [(len(prompt) + i, lp) for i, lp in enumerate(c.logprobs)]
         print(dict(self.engine.stats))
-        # The busy request's extend, then one for every group: only tokens and rows split extends.
-        self.assertEqual(self.engine.stats["extend_calls"], 2)
+        # One extend for every group: only tokens and rows split extends (6 forks > max_group 4).
+        self.assertEqual(self.engine.stats["extend_calls"], 1)
         self._assert_logp_close(self._logp_errors(seqs, scored))
         for sid in seqs:
             self.engine.release(sid)
