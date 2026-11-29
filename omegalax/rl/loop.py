@@ -83,7 +83,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
               eval_tasks: list[dict], cfg: LoopConfig, log, dump, save):
     """Trains ``cfg.num_steps`` steps; ``log`` receives each step's metrics and each evaluation
     (started before step 1 and after every ``eval_every`` steps), ``dump`` the trained samples of
-    every ``dump_every``-th step, ``save`` the policy (``sync.gather`` output) after every
+    every ``dump_every``-th step, ``save`` the policy (``sync.snapshot`` output, host arrays) after every
     ``save_every``-th step (0: never)."""
     G = cfg.groups_per_step
     capacity = asyncio.Semaphore((cfg.rollout_ahead + 1) * G)
@@ -120,7 +120,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         metrics.update(sync.push(trainer.params, trainer.version))
         if cfg.save_every and trainer.version % cfg.save_every == 0:
             t = time.perf_counter()
-            save(trainer.version, sync.gather(trainer.params))
+            save(trainer.version, sync.snapshot(trainer.params))
             metrics["save_s"] = time.perf_counter() - t
         return metrics
 

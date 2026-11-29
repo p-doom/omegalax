@@ -11,6 +11,7 @@ import os
 os.environ.setdefault("JAX_PLATFORMS", "cuda")
 
 import jax
+from flax import nnx
 import numpy as np
 from absl.testing import absltest
 from huggingface_hub import snapshot_download
@@ -74,14 +75,14 @@ class AsyncInvariantsTest(absltest.TestCase):
             logit_tile_tokens=4096, pad_id=pad, host_optimizer=False,
         ))
         sync = WeightSync(trainer.graphdef, trainer.params)
-        replica, shardings = engine_replica(sync.gather(trainer.params), cfg, sub_mesh(devices[1:2], 1, 1, 1))
+        replica = engine_replica(nnx.to_pure_dict(trainer.params), cfg, sub_mesh(devices[1:2], 1, 1, 1))
         engine = Engine(replica, EngineConfig(
             num_pages=1024, max_context=2048, decode_steps=8, decode_buckets=(8, 16, 32, 64),
             extend_buckets=(512, 1024, 2048), eos_token_ids=(eos, pad), pad_id=pad, max_group=4, max_sessions=64,
         ))
         del replica, model
         engine.start()
-        sync.add(engine, shardings)
+        sync.add(engine)
         # Long answers keep trajectories generating across several weight pushes.
         prompts = ["Count from one to three hundred in words.", "Write a very long epic poem about rivers.",
                    "Explain recursion with ten detailed examples.", "List one hundred animals and a fact each."]

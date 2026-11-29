@@ -18,6 +18,7 @@ from pathlib import Path
 
 from absl import app, flags
 import jax
+from flax import nnx
 import jax.numpy as jnp
 import numpy as np
 from transformers import AutoTokenizer
@@ -145,11 +146,11 @@ def main(argv):
         max_sessions=FLAGS.max_sessions,
     )
     sync = WeightSync(trainer.graphdef, trainer.params)
-    params = sync.gather(trainer.params)
+    params = nnx.to_pure_dict(trainer.params)
     for i in range(ne):
         mesh = sub_mesh(devices[nt + i * tp : nt + (i + 1) * tp], tp, 1, 1)
-        replica, shardings = engine_replica(params, cfg, mesh)
-        sync.add(Engine(replica, ecfg), shardings)
+        replica = engine_replica(params, cfg, mesh)
+        sync.add(Engine(replica, ecfg))
         del replica
     del params
     engines = sync.engines

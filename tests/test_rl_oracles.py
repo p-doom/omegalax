@@ -7,6 +7,7 @@ import os
 os.environ.setdefault("JAX_PLATFORMS", "cuda,cpu")  # cpu: the host-optimizer placement
 
 import jax
+from flax import nnx
 import numpy as np
 from absl.testing import absltest
 from huggingface_hub import snapshot_download
@@ -58,7 +59,7 @@ class RLOracleTest(absltest.TestCase):
             ),
         )
         cls.sync = WeightSync(cls.trainer.graphdef, cls.trainer.params)
-        replica, shardings = engine_replica(cls.sync.gather(cls.trainer.params), cfg, sub_mesh(devices[2:3], 1, 1, 1))
+        replica = engine_replica(nnx.to_pure_dict(cls.trainer.params), cfg, sub_mesh(devices[2:3], 1, 1, 1))
         cls.engine = Engine(
             replica,
             EngineConfig(
@@ -69,8 +70,7 @@ class RLOracleTest(absltest.TestCase):
         )
         del replica, model
         cls.engine.start()
-        cls.shardings = shardings
-        cls.sync.add(cls.engine, shardings)
+        cls.sync.add(cls.engine)
 
     @classmethod
     def tearDownClass(cls):
@@ -122,7 +122,7 @@ class RLOracleTest(absltest.TestCase):
         self._assert_close(self._errors(self._rollouts(0)), "oracle 1")
 
     def test_2_weight_sync_no_compile_and_matching_logprobs(self):
-        old = jax.tree.map(lambda x: x.copy(), self.sync.gather(self.trainer.params))
+        old = self.sync.snapshot(self.trainer.params)
         # Eight samples: rows hold several each, and the batch spans more than one microbatch.
         samples = self._rollouts(1) + self._rollouts(11)
         adv = [1.0, -1.0, 0.5, -0.5] * 2
@@ -149,7 +149,7 @@ class RLOracleTest(absltest.TestCase):
         self.assertTrue(all(v == 2 for s in fresh for v, m in zip(s.versions, s.mask) if m))
         new_errs = self._errors(fresh)
         self._assert_close(new_errs, "oracle 2 after sync")
-        self.engine.update_weights(jax.device_put(old, self.shardings), version=0).result()
+        self.engine.update_weights(old, version=0).result()
         # score() rejects pad, which these stop_at_eos=False rollouts can sample anywhere: score the prefix before it.
         scored = [s.tokens[: s.tokens.index(self.pad)] if self.pad in s.tokens else s.tokens for s in fresh]
         old_ref = self.engine.score(scored).result()
