@@ -502,6 +502,12 @@ class OverlapTest(absltest.TestCase):
         self.assertGreater(stats["decode_masked_rows"], 0)
         # An EOS turn runs at most one masked call; an aborted turn at most two (both in flight).
         self.assertLessEqual(stats["decode_masked_rows"], reasons["stop"] + 2 * reasons["abort"])
+        # Row-steps split into tokens, bucket padding, masked rows and steps after a turn ended.
+        K = cfg.decode_steps
+        pad = stats["decode_row_steps"] - K * stats["decode_rows"]
+        tail = K * (stats["decode_rows"] - stats["decode_masked_rows"]) - stats["decode_tokens"]
+        self.assertGreaterEqual(pad, 0)
+        self.assertGreaterEqual(tail, 0)
         self.assertLess(errs.mean(), LOGP_MEAN)
         self.assertLess(np.quantile(errs, 0.999), LOGP_P999)
 

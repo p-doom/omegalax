@@ -298,9 +298,12 @@ class Engine:
         self._command: tuple = ()
         self._thread: threading.Thread | None = None
         # Cumulative counters, read from any thread: extend_s / decode_s (seconds in device
-        # calls), extend_calls, extend_tokens, decode_calls, decode_tokens, decode_row_steps,
-        # decode_masked_rows (rows of turns that had ended before their call was processed),
-        # evict_idle / evict_waiting (evictions by victim kind) and evicted_tokens.
+        # calls), extend_calls, extend_tokens, decode_calls, decode_tokens, decode_row_steps
+        # (bucket rows x steps), decode_rows (turns' rows in the calls), decode_masked_rows (rows
+        # of turns that had ended before their call was processed), evict_idle / evict_waiting
+        # (evictions by victim kind) and evicted_tokens. Decode row-steps split exactly into
+        # tokens, bucket padding (row_steps - steps x rows), masked rows (steps x masked_rows)
+        # and the steps after a turn ends within its last call (the rest).
         self.stats = collections.Counter()
 
     def start(self) -> dict[str, float]:
@@ -799,6 +802,7 @@ class Engine:
         self._inflight.append(_DecodeCall([(s, s.turn) for s in rows], out, self._version))
         self.stats["decode_calls"] += 1
         self.stats["decode_row_steps"] += K * B
+        self.stats["decode_rows"] += len(rows)
         return True
 
     def _process_decode(self) -> None:
