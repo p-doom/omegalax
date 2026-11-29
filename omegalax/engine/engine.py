@@ -332,12 +332,12 @@ def _pool_specs(model: nnx.Module, cfg: EngineConfig, tp: int) -> list:
     return specs
 
 
-def fit_num_pages(model: nnx.Module, cfg: EngineConfig, memory_fraction: float) -> int:
-    """KV pages that fill ``memory_fraction`` of the memory still free on the model's devices,
-    after its weights, the engine's DeltaNet session slots and one more copy of the model's state
-    (a weight push holds the received params beside the old ones); the rest is for compiled
-    programs (SGLang's mem_fraction_static, applied to what the weights leave). Raises unless one
-    ``max_context`` session fits. ``cfg.num_pages`` is ignored."""
+def fit_num_pages(model: nnx.Module, cfg: EngineConfig, margin_bytes: int = 1 << 30) -> int:
+    """KV pages that fill the memory free on the model's devices after its weights, less what
+    serving needs beside the pool: a push's staging (one bucket plus the largest leaf), the temp
+    buffers of the largest decode and extend programs, the DeltaNet session slots and
+    ``margin_bytes``. Raises unless one ``max_context`` session fits. ``cfg.num_pages`` is
+    ignored."""
     leaves = jax.tree.leaves(nnx.state(model))
     mesh = leaves[0].sharding.mesh
     tp = mesh.shape["tp"]
@@ -345,23 +345,22 @@ def fit_num_pages(model: nnx.Module, cfg: EngineConfig, memory_fraction: float) 
     if any(s is None for s in stats):
         raise ValueError(f"No memory statistics on {mesh.devices.flat[0].platform}.")
     free = min(s["bytes_limit"] - s["bytes_in_use"] for s in stats)
-    held = collections.Counter()
-    for x in leaves:
-        for shard in x.addressable_shards:
-            held[shard.device] += shard.data.nbytes
-    push = max(held.values())
+    largest = max(shard.data.nbytes for x in leaves for shard in x.addressable_shards)
+    temp = Engine(model, dataclasses.replace(cfg, num_pages=2))._program_temp_bytes()
 
     def per_device(num_pages):
         specs = _pool_specs(model, dataclasses.replace(cfg, num_pages=num_pages), tp)
         return sum(np.prod(sh) * jnp.dtype(dt).itemsize for x in specs for sh, dt, _ in x) // tp
 
     page = per_device(2) - per_device(1)
-    pages = int((free * memory_fraction - push - (per_device(1) - page)) // page)
+    rest = free - cfg.push_bucket_bytes - largest - temp - margin_bytes - (per_device(1) - page)
+    pages = int(rest // page)
     need = -(-cfg.max_context // cfg.page_size)
     if pages < need:
         raise ValueError(
-            f"{memory_fraction:.0%} of {free / 2**30:.1f} GiB free holds {pages} KV pages; one "
-            f"session of max_context={cfg.max_context} needs {need}."
+            f"{free / 2**30:.1f} GiB free, less {temp / 2**30:.1f} GiB of program temps, a push's "
+            f"staging and the margin, holds {pages} KV pages; one session of "
+            f"max_context={cfg.max_context} needs {need}."
         )
     return pages
 
@@ -480,6 +479,31 @@ class Engine:
         self._thread = threading.Thread(target=self._loop, args=(ready,), daemon=True)
         self._thread.start()
         return ready.result()
+
+    def _program_temp_bytes(self) -> int:
+        """Temp buffers of the largest decode and extend programs, compiled from abstract values;
+        they do not depend on the pool's size."""
+        abstract = lambda shape, dtype, spec: jax.ShapeDtypeStruct(
+            shape, dtype, sharding=NamedSharding(self._mesh, spec)
+        )
+        pools = [tuple(abstract(*spec) for spec in specs) for specs in self._pool_specs]
+        state = [cast.out_info for cast in self._to_inference]
+        carry = abstract(self._carry_shape, jnp.int32, P())
+        B, T = max(self.cfg.decode_buckets), max(self.cfg.extend_buckets)
+        with jax.set_mesh(self._mesh):
+            decode = self._decode_jit.lower(
+                state,
+                pools,
+                carry,
+                *self._decode_inputs([], B),
+                self._eos,
+                num_steps=self.cfg.decode_steps,
+                num_work=B + self.cfg.spare_work,
+            ).compile()
+            extend = self._extend_jit.lower(
+                state, pools, *self._extend_inputs([], T), block_q=self._block_q
+            ).compile()
+        return max(c.memory_analysis().temp_size_in_bytes for c in (decode, extend))
 
     def _warmup(self) -> dict[str, float]:
         self._state = [cast(x) for cast, x in zip(self._to_inference, self._state)]

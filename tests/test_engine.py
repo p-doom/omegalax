@@ -583,11 +583,11 @@ class SettlementTest(absltest.TestCase):
 
 
 class PoolSizingTest(absltest.TestCase):
-    """fit_num_pages sizes the KV pool from the free device memory, as SGLang's
-    mem_fraction_static does, leaving room for a weight push, and refuses a pool that cannot hold
-    one max_context session."""
+    """fit_num_pages gives the KV pool what the weights leave, less a push's staging, the largest
+    program's temp buffers and a margin; the engine then serves and takes a push while decoding.
+    A budget that cannot hold one max_context session raises."""
 
-    def test_pool_fills_the_fraction(self):
+    def test_pool_fills_the_budget(self):
         if jax.device_count() != 1 or jax.devices()[0].memory_stats() is None:
             self.skipTest("single-device test with memory statistics")
         # DeltaNet layers (whose per-slot state the pool shares memory with), in shapes the GPU
@@ -611,22 +611,28 @@ class PoolSizingTest(absltest.TestCase):
             max_sessions=8,
         )
         stats = jax.devices()[0].memory_stats()
-        # A quarter of the free memory, less one more copy of the weights for a push to land in.
-        weights = sum(x.nbytes for x in jax.tree.leaves(nnx.state(model)))
-        budget = 0.25 * (stats["bytes_limit"] - stats["bytes_in_use"]) - weights
+        free = stats["bytes_limit"] - stats["bytes_in_use"]
         with self.assertRaises(ValueError):
-            fit_num_pages(model, engine_cfg, 1e-9)
-        pages = fit_num_pages(model, engine_cfg, 0.25)
+            fit_num_pages(model, engine_cfg, margin_bytes=free)
+        # All but ~4 GiB of the free memory goes to the margin, so the pool stays small.
+        margin = free - (4 << 30)
+        pages = fit_num_pages(model, engine_cfg, margin_bytes=margin)
         engine = _engine(model, dataclasses.replace(engine_cfg, num_pages=pages))
         engine.start()
         pools = [x for pair in engine._pools for x in pair]
         page = sum(x.nbytes for x in pools if x.shape[0] != engine_cfg.max_sessions + 2) / pages
         used = sum(x.nbytes for x in pools)
+        largest = max(x.nbytes for x in jax.tree.leaves(nnx.state(model)))
+        temp = engine._program_temp_bytes()
+        budget = free - engine_cfg.push_bucket_bytes - largest - temp - margin
         self.assertLessEqual(used, budget)
         self.assertGreater(used, budget - page)
         rng = np.random.default_rng(0)
-        c = engine.generate(Request([5, 6, 7], _keys(rng, 1), [8], [1.0], stop_at_eos=False))[0]
-        self.assertLen(c.result().tokens, 8)
+        decoding = engine.generate(
+            Request([5, 6, 7], _keys(rng, 2), [64] * 2, [1.0] * 2, stop_at_eos=False)
+        )
+        engine.update_weights(nnx.to_pure_dict(nnx.state(model)), 1).result()
+        self.assertEqual([len(f.result().tokens) for f in decoding], [64, 64])
         engine.stop()
 
 
