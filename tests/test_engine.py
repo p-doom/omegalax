@@ -23,7 +23,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
 
 from omegalax.distributed.mesh import mesh_rules
-from omegalax.engine import Engine, EngineConfig, Request
+from omegalax.engine import Engine, EngineConfig, Request, fit_num_pages
 from omegalax.engine.engine import _inference_layout, _put
 from omegalax.text import api as text_api
 from omegalax.models.qwen3.loader import create_qwen3_from_safetensors
@@ -576,6 +576,44 @@ class SettlementTest(absltest.TestCase):
         self.assertEqual(len(busy.result(timeout=120)), 16)
         self._failed([bad], ValueError)
         self._failed(queued, ValueError)
+
+
+class PoolSizingTest(absltest.TestCase):
+    """fit_num_pages sizes the KV pool from the free device memory, as SGLang's
+    mem_fraction_static does, and refuses a pool that cannot hold one max_context session."""
+
+    def test_pool_fills_the_fraction(self):
+        if jax.device_count() != 1 or jax.devices()[0].memory_stats() is None:
+            self.skipTest("single-device test with memory statistics")
+        mesh = dict(tp_size=1, fsdp_size=1, dp_size=1)
+        model = text_api.init_model("qwen3.5-smoke", jax.random.key(0), **mesh)[0]
+        cfg = EngineConfig(
+            num_pages=0,
+            max_context=2048,
+            decode_steps=8,
+            decode_buckets=(4,),
+            extend_buckets=(256,),
+            eos_token_ids=(0,),
+            pad_id=1,
+            max_group=4,
+            max_sessions=8,
+        )
+        stats = jax.devices()[0].memory_stats()
+        budget = 0.25 * (stats["bytes_limit"] - stats["bytes_in_use"])
+        with self.assertRaises(ValueError):
+            fit_num_pages(model, cfg, 1e-9)
+        pages = fit_num_pages(model, cfg, 0.25)
+        engine = _engine(model, dataclasses.replace(cfg, num_pages=pages))
+        engine.start()
+        pools = [x for pair in engine._pools for x in pair]
+        page = sum(x.nbytes for x in pools if x.shape[0] != cfg.max_sessions + 2) / pages
+        used = sum(x.nbytes for x in pools)
+        self.assertLessEqual(used, budget)
+        self.assertGreater(used, budget - page)
+        rng = np.random.default_rng(0)
+        c = engine.generate(Request([5, 6, 7], _keys(rng, 1), [8], [1.0], stop_at_eos=False))[0]
+        self.assertLen(c.result().tokens, 8)
+        engine.stop()
 
 
 class PeakMemoryTest(absltest.TestCase):

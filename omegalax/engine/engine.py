@@ -231,6 +231,66 @@ def _assemble(pieces, shape, offsets):
     return out
 
 
+def _layers(model: nnx.Module):
+    return model.text.layers if isinstance(model, steps.Qwen3_5ForCausalLM) else model.layers
+
+
+def _pool_specs(model: nnx.Module, cfg: EngineConfig, tp: int) -> list:
+    """Per layer, ``(shape, dtype, spec)`` of its pools: two KV page pools, or a DeltaNet conv
+    window and state per session slot. Pools are sharded like the activations they hold: KV and
+    DeltaNet states by head, the conv window by channel (the sharding of in_proj_qkv's output)."""
+    num_slots = cfg.max_sessions + 2
+    specs = []
+    for layer in _layers(model):
+        if hasattr(layer, "attn"):
+            a = layer.attn
+            if a.num_kv_heads % tp:
+                raise ValueError(f"{a.num_kv_heads} KV heads do not split over tp={tp}.")
+            shape = (a.num_kv_heads, cfg.num_pages, cfg.page_size, a.head_dim)
+            page = (shape, jnp.bfloat16, P("tp"))
+            specs.append((page, page))
+        else:
+            d = layer.linear_attn
+            if d.num_k_heads % tp:
+                raise ValueError(f"{d.num_k_heads} DeltaNet key heads do not split over tp={tp}.")
+            conv_shape = (num_slots, d.conv_kernel_size - 1, 2 * d.key_dim + d.value_dim)
+            state_shape = (num_slots, d.num_v_heads, d.head_k_dim, d.head_v_dim)
+            specs.append(
+                (
+                    (conv_shape, jnp.bfloat16, P(None, None, "tp")),
+                    (state_shape, jnp.float32, P(None, "tp")),
+                )
+            )
+    return specs
+
+
+def fit_num_pages(model: nnx.Module, cfg: EngineConfig, memory_fraction: float) -> int:
+    """KV pages that fill ``memory_fraction`` of the memory still free on the model's devices,
+    after its weights and the engine's DeltaNet session slots (SGLang's mem_fraction_static,
+    applied to what the weights leave); the rest is for compiled programs. Raises unless one
+    ``max_context`` session fits. ``cfg.num_pages`` is ignored."""
+    mesh = jax.tree.leaves(nnx.state(model))[0].sharding.mesh
+    tp = mesh.shape["tp"]
+    stats = [d.memory_stats() for d in mesh.devices.flat]
+    if any(s is None for s in stats):
+        raise ValueError(f"No memory statistics on {mesh.devices.flat[0].platform}.")
+    free = min(s["bytes_limit"] - s["bytes_in_use"] for s in stats)
+
+    def per_device(num_pages):
+        specs = _pool_specs(model, dataclasses.replace(cfg, num_pages=num_pages), tp)
+        return sum(np.prod(sh) * jnp.dtype(dt).itemsize for x in specs for sh, dt, _ in x) // tp
+
+    page = per_device(2) - per_device(1)
+    pages = int((free * memory_fraction - (per_device(1) - page)) // page)
+    need = -(-cfg.max_context // cfg.page_size)
+    if pages < need:
+        raise ValueError(
+            f"{memory_fraction:.0%} of {free / 2**30:.1f} GiB free holds {pages} KV pages; one "
+            f"session of max_context={cfg.max_context} needs {need}."
+        )
+    return pages
+
+
 class Engine:
     def __init__(self, model: nnx.Module, cfg: EngineConfig):
         self.cfg = cfg
@@ -276,34 +336,13 @@ class Engine:
         )
         self._state = jax.tree.leaves(state)
         graphdef = (graphdef, jax.tree.structure(state))
-        layers = model.text.layers if isinstance(model, steps.Qwen3_5ForCausalLM) else model.layers
+        layers = _layers(model)
         num_slots = cfg.max_sessions + 2
-        # Pools are sharded like the activations they hold: KV and DeltaNet states by head, the
-        # conv window by channel (the sharding of in_proj_qkv's output).
-        self._pool_specs = []
-        for layer in layers:
-            if hasattr(layer, "attn"):
-                a = layer.attn
-                if a.num_kv_heads % tp:
-                    raise ValueError(f"{a.num_kv_heads} KV heads do not split over tp={tp}.")
-                page = ((a.num_kv_heads, cfg.num_pages, S, a.head_dim), jnp.bfloat16, P("tp"))
-                self._pool_specs.append((page, page))
-            else:
-                d = layer.linear_attn
-                if d.num_k_heads % tp:
-                    raise ValueError(
-                        f"{d.num_k_heads} DeltaNet key heads do not split over tp={tp}."
-                    )
-                self._conv_k = d.conv_kernel_size
-                conv_shape = (num_slots, d.conv_kernel_size - 1, 2 * d.key_dim + d.value_dim)
-                state_shape = (num_slots, d.num_v_heads, d.head_k_dim, d.head_v_dim)
-                self._pool_specs.append(
-                    (
-                        (conv_shape, jnp.bfloat16, P(None, None, "tp")),
-                        (state_shape, jnp.float32, P(None, "tp")),
-                    )
-                )
-        self._linear = len(self._pool_specs) != sum(hasattr(x, "attn") for x in layers)
+        self._pool_specs = _pool_specs(model, cfg, tp)
+        self._linear = any(not hasattr(x, "attn") for x in layers)
+        if self._linear:
+            linear = next(x.linear_attn for x in layers if not hasattr(x, "attn"))
+            self._conv_k = linear.conv_kernel_size
         self._block_q = EXTEND_TILE
         self._align = max(self._block_q, _DELTANET_CHUNK if self._linear else 1)
         self._free_slots = list(range(num_slots - 1, steps.TRASH_SLOT, -1))
