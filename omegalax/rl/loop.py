@@ -19,16 +19,19 @@ from omegalax.rl.weights import WeightSync
 
 @dataclasses.dataclass(frozen=True)
 class LoopConfig:
-    """At most ``(rollout_ahead + 1) * groups_per_step`` groups are launched and not yet trained. A batch
-    takes completed groups in launch order and carries groups still in flight over to a later batch,
-    except groups the next step could no longer train within ``max_staleness`` versions of the weights
-    pushed when they launched: the batch waits for those. With ``max_staleness > rollout_ahead`` no
-    trained token is more than ``max_staleness`` versions old and no group is dropped; with
-    ``max_staleness = 0`` every group is due, so batches are consecutive launch-order runs (FIFO)."""
+    """A group launches when (i) fewer than ``rollout_groups`` groups are in rollout (generating or in a
+    tool call) and (ii) fewer than ``(max_staleness + 1) * groups_per_step`` groups are untrained, the
+    batch being formed or trained included. The batch at step ``v`` takes every untrained group launched
+    while the engines held a version ``<= v - max_staleness`` (due; it waits for them), then completed
+    groups in launch order until it holds ``groups_per_step``; groups still in rollout carry over.
+    So no trained token is more than ``max_staleness`` versions old, no group is dropped for
+    staleness, untrained groups never exceed (ii) and a batch exceeds ``groups_per_step`` only when
+    more due groups than that are left. ``max_staleness = 0`` is synchronous: batches are consecutive
+    launch-order runs."""
 
     num_steps: int
     groups_per_step: int
-    rollout_ahead: int
+    rollout_groups: int
     max_staleness: int
     rollout: RolloutConfig
     seed: int
@@ -99,8 +102,8 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
     (0: never). ``start`` is a loop state: groups consumed, dropped counts and training wall clock.
     Groups launched but not consumed at a checkpoint are not saved; a resumed run regenerates them."""
     G = cfg.groups_per_step
-    capacity = asyncio.Semaphore((cfg.rollout_ahead + 1) * G)
     ready: asyncio.Queue = asyncio.Queue()
+    freed = asyncio.Event()  # a group left rollout or the untrained set, or a step's batch was pushed
     load = [0] * len(engines)
     rng = np.random.default_rng([cfg.seed, trainer.version])
     running = set()
@@ -115,15 +118,24 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         except Exception as exc:
             result = exc
         load[e] -= 1
+        freed.set()
         await ready.put((gid, result))
+
+    def admitted():
+        return sum(load) < cfg.rollout_groups and len(launched) + in_batch < (cfg.max_staleness + 1) * G
 
     async def produce():
         for gid, task in enumerate(itertools.islice(tasks, start["next_gid"], None), start["next_gid"]):
             if gid in skip:
                 continue
-            await capacity.acquire()
+            while True:
+                freed.clear()
+                if admitted():
+                    break
+                await freed.wait()
             # Every token of the group is sampled at this version or later.
             launched[gid] = pushed
+            # The engine with the fewest groups in rollout, so rollout_groups splits evenly.
             e = int(np.argmin(load))
             load[e] += 1
             t = asyncio.create_task(one_group(gid, task, e))
@@ -164,6 +176,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
     warmup = loop.run_in_executor(train_thread, trainer.warmup)
     pushed = trainer.version  # engines start at the trainer's version (scripts/train_rl.py pushes it)
     launched, done = {}, {}  # launched and not consumed: gid -> version pushed at launch; completed: gid -> group
+    in_batch = 0  # groups of the batch being formed or trained
     watermark, consumed_above, skip = start["next_gid"], set(start["consumed_above"]), set(start["consumed_above"])
     producer = asyncio.create_task(produce())
     occupancy = []  # per second: groups generating on each engine, completed groups awaiting a batch
@@ -177,6 +190,15 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
     dropped = start["dropped_error"]
     errors = []
 
+    def consume(gid):
+        nonlocal watermark
+        del launched[gid]
+        consumed_above.add(gid)
+        while watermark in consumed_above:
+            consumed_above.remove(watermark)
+            watermark += 1
+        return done.pop(gid)
+
     def receive(item):
         gid, result = item
         if isinstance(result, Exception):
@@ -187,29 +209,28 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
     for step in range(first, cfg.num_steps):
         t_wait = time.perf_counter()
         batch, due_waits = [], 0
-        while len(batch) < G:
+        while True:
             while not ready.empty():
                 receive(ready.get_nowait())
-            # The oldest group that is completed or due (the next step could no longer train it within
-            # max_staleness): groups before it are in flight and carry over.
+            # Due groups first (all of them: the next step could no longer train them within max_staleness),
+            # then completed groups in launch order up to G; groups still in rollout carry over.
             v = trainer.version
-            gid = next((g for g in sorted(launched) if g in done or launched[g] + cfg.max_staleness <= v), None)
-            if gid not in done:
-                due_waits += gid is not None
+            due = [g for g in sorted(launched) if launched[g] + cfg.max_staleness <= v]
+            take = due[:1] or ([next((g for g in sorted(launched) if g in done), None)] if len(batch) < G else [])
+            if not take:
+                break
+            if take[0] not in done:
+                due_waits += bool(due)
                 receive(await ready.get())
                 continue
-            group = done.pop(gid)
-            del launched[gid]
-            consumed_above.add(gid)
-            while watermark in consumed_above:
-                consumed_above.remove(watermark)
-                watermark += 1
+            group = consume(take[0])
             if any(s.status == "error" for s in group):
                 dropped += 1
                 errors += [s.error for s in group if s.error][:1]
-                capacity.release()
+                freed.set()
                 continue
             batch.append(group)
+            in_batch += 1
         wait_s = time.perf_counter() - t_wait
         newest = max(s.group for g in batch for s in g[:1])
         samples = [s for g in batch for s in g]
@@ -221,8 +242,8 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         metrics = await loop.run_in_executor(train_thread, train, batch)
         if step == first:
             metrics["train/warmup_s"] = await warmup
-        for _ in batch:
-            capacity.release()
+        in_batch = 0
+        freed.set()
         now = time.perf_counter()
         totals = _engine_totals(engines)
         decode_s, extend_s, decode_tokens, row_steps, extend_tokens, decode_calls, *_ = totals - totals0
@@ -241,6 +262,8 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
             "groups/finished_ahead": len(done),
             "groups/carried_over": sum(g < newest for g in launched),
             "groups/due_waits": due_waits,
+            "groups/trained": len(batch),
+            "groups/untrained": len(launched),
             "staleness/mean": float(lags.mean()),
             "staleness/max": int(lags.max()),
             # Groups of this batch by the lag of their oldest token: [lag 0, lag 1, ...].

@@ -1,9 +1,9 @@
 """Single-controller asynchronous GRPO in one process.
 
 The trainer owns a device sub-mesh; the remaining devices run rollout engines (TP each). An asyncio
-controller keeps at most ``(rollout_ahead + 1) * groups_per_step`` prompt groups outstanding,
-the trainer thread consumes completed groups, takes one optimizer step per batch and pushes the
-new weights to every engine, which apply them at their next decode-call boundary.
+controller keeps up to ``rollout_groups`` prompt groups in rollout (omegalax.rl.loop.LoopConfig), the
+trainer thread consumes completed groups, takes one optimizer step per batch and pushes the new weights
+to every engine, which apply them at their next decode-call boundary.
 """
 
 from __future__ import annotations
@@ -44,8 +44,8 @@ flags.DEFINE_integer("groups_per_step", 32, "Prompt groups per optimizer step.")
 flags.DEFINE_integer("group_size", 8, "Samples per prompt.")
 flags.DEFINE_integer("max_response", 8192, "Tokens after the prompt (generated and observed).")
 flags.DEFINE_float("temperature", 1.0, "Sampling temperature (no top-p/top-k).")
-flags.DEFINE_integer("rollout_ahead", 1, "Batches generated beyond the one being trained.")
-flags.DEFINE_integer("max_staleness", 4, "No trained token older than this many versions (> rollout_ahead); 0: launch-order batches.")
+flags.DEFINE_integer("rollout_groups", 64, "Groups in rollout (generating or in a tool call) across all engines.")
+flags.DEFINE_integer("max_staleness", 4, "No trained token older than this many versions; 0: synchronous launch-order batches.")
 flags.DEFINE_float("lr", 1e-6, "Constant learning rate.")
 flags.DEFINE_float("weight_decay", 0.1, "AdamW weight decay (matrices only).")
 flags.DEFINE_float("adam_b1", 0.9, "Adam beta1.")
@@ -104,10 +104,9 @@ def main(argv):
     if nt + FLAGS.engine_devices > len(devices) or FLAGS.engine_devices % tp:
         raise ValueError(f"{nt} trainer + {FLAGS.engine_devices} engine devices (tp={tp}) on {len(devices)} visible.")
     ne = FLAGS.engine_devices // tp
-    per_engine = (-(-(FLAGS.rollout_ahead + 1) * FLAGS.groups_per_step // ne) * FLAGS.group_size
-                  + -(-FLAGS.eval_concurrency // ne))
-    if 0 < FLAGS.max_staleness <= FLAGS.rollout_ahead:
-        raise ValueError("max_staleness must be 0 (launch-order batches) or exceed rollout_ahead (staleness bound).")
+    per_engine = -(-FLAGS.rollout_groups // ne) * FLAGS.group_size + -(-FLAGS.eval_concurrency // ne)
+    if FLAGS.rollout_groups > (FLAGS.max_staleness + 1) * FLAGS.groups_per_step:
+        raise ValueError("rollout_groups cannot exceed (max_staleness + 1) * groups_per_step untrained groups.")
     if FLAGS.eval_samples > FLAGS.group_size:
         raise ValueError("eval_samples must not exceed group_size (the engine's max_group).")
     if FLAGS.eval_concurrency < FLAGS.eval_samples * ne:
@@ -131,6 +130,10 @@ def main(argv):
     max_context = max(len(env.prompt(r)) for r in rows) + FLAGS.max_response
     if max_context > FLAGS.row_tokens:
         raise ValueError(f"Longest prompt + max_response = {max_context} exceeds row_tokens={FLAGS.row_tokens}.")
+    # Every session may hold max_context tokens of KV pages at once.
+    if per_engine * -(-max_context // EngineConfig.page_size) > FLAGS.num_pages:
+        raise ValueError(f"{per_engine} sessions of up to {max_context} tokens per engine need more than "
+                         f"num_pages={FLAGS.num_pages} KV pages.")
 
     t0 = time.perf_counter()
     if nt % FLAGS.trainer_dp:
@@ -219,7 +222,7 @@ def main(argv):
     lcfg = loop.LoopConfig(
         num_steps=FLAGS.num_steps,
         groups_per_step=FLAGS.groups_per_step,
-        rollout_ahead=FLAGS.rollout_ahead,
+        rollout_groups=FLAGS.rollout_groups,
         max_staleness=FLAGS.max_staleness,
         rollout=RolloutConfig(FLAGS.group_size, FLAGS.max_response, FLAGS.temperature),
         seed=FLAGS.seed,

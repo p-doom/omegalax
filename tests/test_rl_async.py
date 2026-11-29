@@ -25,7 +25,7 @@ from omegalax.rl.weights import WeightSync, engine_replica, load_causal_lm, sub_
 from tests.real_weights import requires_real_weights
 
 LOGP_MEAN, LOGP_P99 = 0.03, 0.30
-MAX_STALENESS = 3  # > rollout_ahead (2): the bound holds and stragglers carry over
+MAX_STALENESS = 3
 
 
 class ParityEnv:
@@ -90,7 +90,7 @@ class AsyncInvariantsTest(absltest.TestCase):
         prompts = ["Count from one to three hundred in words.", "Write a very long epic poem about rivers.",
                    "Explain recursion with ten detailed examples.", "List one hundred animals and a fact each."]
         tasks = ({"prompt": [{"role": "user", "content": p}]} for _ in iter(int, 1) for p in prompts)
-        cfg_loop = loop.LoopConfig(num_steps=6, groups_per_step=3, rollout_ahead=2,
+        cfg_loop = loop.LoopConfig(num_steps=6, groups_per_step=3, rollout_groups=9,
                                    max_staleness=MAX_STALENESS, rollout=RolloutConfig(4, 1500, 1.0), seed=0,
                                    eval_every=2, eval_samples=1, eval_concurrency=4,
                                    dump_every=1000, save_every=0, ckpt_every=0)
