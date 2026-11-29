@@ -13,7 +13,7 @@ def build_lr_schedule(
     schedule: str = "linear",
     end_factor: float = 0.0,
     stable_fraction: float = 0.8,
-) -> optax.Schedule | float:
+) -> optax.Schedule:
     """Build a learning rate schedule.
 
     Args:
@@ -33,7 +33,7 @@ def build_lr_schedule(
                 end_value=peak_lr,
                 transition_steps=warmup_steps,
             )
-        return peak_lr
+        return optax.constant_schedule(peak_lr)
 
     decay_steps = max(num_steps - warmup_steps, 1)
 
