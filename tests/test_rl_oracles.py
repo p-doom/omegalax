@@ -150,6 +150,14 @@ class RLOracleTest(absltest.TestCase):
         self.assertTrue(all(v == 2 for s in fresh for v, m in zip(s.versions, s.mask) if m))
         new_errs = self._errors(fresh)
         self._assert_close(new_errs, "oracle 2 after sync")
+        # A stepped policy that turned near-deterministic (logp ~ 0 on both sides) would pass the check above
+        # trivially; tokens with p < 0.999 must stay about as common as before the steps, and pass on their own.
+        logp = lambda ss: np.concatenate([np.asarray(s.logprobs)[np.asarray(s.mask) == 1] for s in ss])
+        live_before, live = logp(samples) < -1e-3, logp(fresh) < -1e-3
+        print(f"oracle 2 tokens: {live.size}, mean behaviour logp {logp(fresh).mean():.3f}; p < 0.999 on "
+              f"{live.mean():.1%} (before the steps {live_before.mean():.1%})")
+        self.assertGreater(live.mean(), 0.5 * live_before.mean())
+        self._assert_close(new_errs[live], "oracle 2 after sync, tokens with p < 0.999")
         self.engine.update_weights(old, version=0).result()
         # score() rejects pad, which these stop_at_eos=False rollouts can sample anywhere: score the prefix before it.
         scored = [s.tokens[: s.tokens.index(self.pad)] if self.pad in s.tokens else s.tokens for s in fresh]
