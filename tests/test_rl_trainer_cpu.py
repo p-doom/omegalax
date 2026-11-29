@@ -6,6 +6,7 @@ sample per row."""
 import dataclasses
 import logging
 import os
+from concurrent.futures import Future
 
 os.environ["JAX_PLATFORMS"] = "cpu"
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
@@ -20,7 +21,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from omegalax.models.sharding_runtime import set_attn_backend
 from omegalax.rl.rollout import Sample
 from omegalax.rl.trainer import TrainConfig, Trainer, _linear_dot
-from omegalax.rl.weights import sub_mesh
+from omegalax.rl.weights import WeightSync, _abstract, sub_mesh
 from omegalax.text import api as text_api
 
 
@@ -188,6 +189,27 @@ class PackingTest(absltest.TestCase):
             default = hidden(trainer.params, packed[0]["tokens"], None, seg)
             explicit = hidden(trainer.params, packed[0]["tokens"], None, seg, restarted)
         np.testing.assert_array_equal(np.asarray(default)[seg > 0], np.asarray(explicit)[seg > 0])
+
+
+class WeightSyncTest(absltest.TestCase):
+    def test_push_hands_engines_the_trainer_arrays(self):
+        with jax.set_mesh(sub_mesh(jax.devices()[:2], 1, 2, 1)):
+            model, cfg = text_api.init_model("qwen3.5-smoke-dense", jax.random.key(0), tp_size=1, fsdp_size=2, dp_size=1)
+        graphdef, params = nnx.split(model, nnx.Param)
+        sync = WeightSync(graphdef, params)
+
+        class Recorder:
+            def update_weights(self, params, version):
+                self.params = params
+                f = Future()
+                f.set_result(None)
+                return f
+
+        engine = Recorder()
+        sync.add(engine, _abstract(cfg, sub_mesh(jax.devices()[2:3], 1, 1, 1))[1])
+        sync.push(params, 1)
+        # Placement is the engine's (device to device); pre-placed arrays went through the host.
+        self.assertEqual({x.sharding.mesh for x in jax.tree.leaves(engine.params)}, {sync.mesh})
 
 
 if __name__ == "__main__":
