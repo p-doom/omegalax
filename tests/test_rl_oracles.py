@@ -7,6 +7,7 @@ import os
 os.environ.setdefault("JAX_PLATFORMS", "cuda,cpu")  # cpu: the host-optimizer placement
 
 import jax
+from flax import nnx
 import numpy as np
 from absl.testing import absltest
 from huggingface_hub import snapshot_download
@@ -59,7 +60,7 @@ class RLOracleTest(absltest.TestCase):
         )
         cls.sync = WeightSync(cls.trainer.graphdef, cls.trainer.params)
         engine_mesh = sub_mesh(devices[cls.TRAINER : cls.TRAINER + cls.ENGINE_TP], cls.ENGINE_TP, 1, 1)
-        replica, shardings = engine_replica(cls.sync.gather(cls.trainer.params), cfg, engine_mesh)
+        replica = engine_replica(nnx.to_pure_dict(cls.trainer.params), cfg, engine_mesh)
         cls.engine = Engine(
             replica,
             EngineConfig(
@@ -70,8 +71,7 @@ class RLOracleTest(absltest.TestCase):
         )
         del replica, model
         cls.engine.start()
-        cls.shardings = shardings
-        cls.sync.add(cls.engine, shardings)
+        cls.sync.add(cls.engine)
 
     @classmethod
     def tearDownClass(cls):
@@ -123,8 +123,7 @@ class RLOracleTest(absltest.TestCase):
         self._assert_close(self._errors(self._rollouts(0)), "oracle 1")
 
     def test_2_weight_sync_no_compile_and_matching_logprobs(self):
-        # Kept on the engine's devices: at 9B a second bfloat16 replica beside the trainer state does not fit.
-        old = jax.device_put(self.sync.gather(self.trainer.params), self.shardings)
+        old = self.sync.snapshot(self.trainer.params)
         # Four samples per trainer device: rows hold several each, and the batch spans more than one microbatch.
         samples = sum((self._rollouts(seed) for seed in (1, 11, 21, 31)[: self.TRAINER]), [])
         adv = [1.0, -1.0, 0.5, -0.5] * self.TRAINER

@@ -24,7 +24,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGe
 
 from omegalax.distributed.mesh import mesh_rules
 from omegalax.engine import Engine, EngineConfig, Request
-from omegalax.engine.engine import _put
+from omegalax.engine.engine import _inference_layout, _put
 from omegalax.text import api as text_api
 from omegalax.models.qwen3.loader import create_qwen3_from_safetensors
 from omegalax.models.qwen3_5.loader import create_qwen3_5_from_safetensors
@@ -502,6 +502,12 @@ class OverlapTest(absltest.TestCase):
         self.assertGreater(stats["decode_masked_rows"], 0)
         # An EOS turn runs at most one masked call; an aborted turn at most two (both in flight).
         self.assertLessEqual(stats["decode_masked_rows"], reasons["stop"] + 2 * reasons["abort"])
+        # Row-steps split into tokens, bucket padding, masked rows and steps after a turn ended.
+        K = cfg.decode_steps
+        pad = stats["decode_row_steps"] - K * stats["decode_rows"]
+        tail = K * (stats["decode_rows"] - stats["decode_masked_rows"]) - stats["decode_tokens"]
+        self.assertGreaterEqual(pad, 0)
+        self.assertGreaterEqual(tail, 0)
         self.assertLess(errs.mean(), LOGP_MEAN)
         self.assertLess(np.quantile(errs, 0.999), LOGP_P999)
 
@@ -618,83 +624,189 @@ class PeakMemoryTest(absltest.TestCase):
         self.assertLess(peak - before, state_bytes / 2)
 
 
-class WeightPushTest(absltest.TestCase):
-    """A push from the trainer's devices reaches a TP2 engine on other devices device to device.
-    RL's trainer holds the gathered weights replicated on its own devices, and ``jax.device_put``
-    copies those through the host onto head- or vocab-sharded engine leaves (no source shard has
-    a target shard's index): 5 s for Qwen3.5-9B."""
+def _nine_b_shaped():
+    """Qwen3.5-9B's widths and vocabulary with 8 of its 32 layers: ~14.6 GB of float32 params."""
+    return dataclasses.replace(
+        text_api.resolve_config("qwen3.5-smoke-dense"),
+        vocab_size=248_320,
+        hidden_size=4096,
+        intermediate_size=12288,
+        num_hidden_layers=8,
+        layer_types=(("linear_attention",) * 3 + ("full_attention",)) * 2,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=256,
+        mrope_section=(11, 11, 10),
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+    )
 
-    def test_tp2_push_from_replicated_trainer_devices(self):
+
+def _engine_replica(params: dict, cfg, mesh) -> Qwen3_5ForCausalLM:
+    """``params`` (any layout) as a Qwen3.5 text model on ``mesh`` in the engine's inference
+    dtypes, the way RL builds its engines."""
+    cfg = text_api.align_config_to_mesh(cfg, mesh)
+    with mesh_rules(mesh):
+        abstract = nnx.eval_shape(lambda: Qwen3_5ForCausalLM(cfg, rngs=nnx.Rngs(0)))
+        specs = jax.tree.leaves(nnx.get_partition_spec(nnx.state(abstract)))
+    state = jax.tree.map(lambda x: x, nnx.state(abstract))
+    nnx.replace_by_pure_dict(state, params)
+    layout = _inference_layout(abstract, state, mesh.shape["tp"])
+    leaves = [
+        _put(x, NamedSharding(mesh, spec), dtype)
+        for x, spec, (dtype, _, _) in zip(jax.tree.leaves(state), specs, layout)
+    ]
+    model = nnx.merge(nnx.graphdef(abstract), jax.tree.unflatten(jax.tree.structure(state), leaves))
+    _finalize_q_shardings(model, mesh)
+    return model
+
+
+class WeightPushTest(absltest.TestCase):
+    """Weight pushes from RL's trainer: float32 params FSDP-sharded over two devices, engines in
+    inference dtypes on the other two. ``jax.device_put`` copies such arrays through the host
+    (no source shard has a target shard's index); RL therefore replicated the whole model in
+    bfloat16 on every trainer device first. Pushes now go device to device straight from the
+    FSDP shards, hold one leaf's pieces at a time on the trainer devices, and run at once for
+    several engines."""
+
+    def test_push_from_fsdp_shards(self):
         if jax.device_count() != 4:
             self.skipTest("four-device test")
         devices = jax.devices()
         axes = ("tp", "fsdp", "dp")
         trainer = jax.make_mesh((1, 2, 1), axes, devices=devices[:2])
-        # Qwen3.5-9B's widths and vocabulary with 8 of its 32 layers: ~14.6 GB of float32 params.
-        cfg = dataclasses.replace(
-            text_api.resolve_config("qwen3.5-smoke-dense"),
-            vocab_size=248_320,
-            hidden_size=4096,
-            intermediate_size=12288,
-            num_hidden_layers=8,
-            layer_types=("linear_attention",) * 3 + ("full_attention",) + ("linear_attention",) * 3
-            + ("full_attention",),
-            num_attention_heads=16,
-            num_key_value_heads=4,
-            head_dim=256,
-            mrope_section=(11, 11, 10),
-            linear_num_key_heads=16,
-            linear_num_value_heads=32,
-            linear_key_head_dim=128,
-            linear_value_head_dim=128,
-        )
-        engine_mesh = jax.make_mesh((2, 1, 1), axes, devices=devices[2:])
-        with jax.set_mesh(engine_mesh):
-            model = text_api.init_model(cfg, jax.random.key(0), tp_size=2, fsdp_size=1, dp_size=1)[0]
-        specs = nnx.to_pure_dict(nnx.state(model))
-        specs = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), specs)
-        engine = _engine(
-            model,
-            EngineConfig(
-                num_pages=8,
-                max_context=1024,
-                decode_steps=8,
-                decode_buckets=(1,),
-                extend_buckets=(256,),
-                eos_token_ids=(0,),
-                pad_id=1,
-            ),
-        )
-        engine.start()
+        cfg = _nine_b_shaped()
+        with jax.set_mesh(trainer):
+            model = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=2, dp_size=1)[0]
+        params = nnx.to_pure_dict(nnx.state(model))
         del model
-        leaves, treedef = jax.tree.flatten(specs)
-        replicated = NamedSharding(trainer, P())
-        normal = lambda s, key: jax.jit(
-            lambda: jax.random.normal(jax.random.key(key), s.shape, s.dtype),
-            out_shardings=replicated,
-        )()
-        seconds = []
-        # Fresh arrays per push, as RL's: jax.device_put reuses a host copy it made of an array
-        # before. The first push compiles the per-shard slices.
-        for version in (1, 2):
+        meshes = {
+            "tp2": jax.make_mesh((2, 1, 1), axes, devices=devices[2:]),
+            "tp1a": jax.make_mesh((1, 1, 1), axes, devices=devices[2:3]),
+            "tp1b": jax.make_mesh((1, 1, 1), axes, devices=devices[3:]),
+        }
+        engine_cfg = EngineConfig(
+            num_pages=8,
+            max_context=1024,
+            decode_steps=8,
+            decode_buckets=(1,),
+            extend_buckets=(256,),
+            eos_token_ids=(0,),
+            pad_id=1,
+        )
+        engines = {k: _engine(_engine_replica(params, cfg, m), engine_cfg) for k, m in meshes.items()}
+        for engine in engines.values():
+            engine.start()
+
+        def fresh():
+            """New arrays per push, as the trainer's after a step (``jax.device_put`` keeps a
+            host copy of an array it moved once)."""
             with jax.set_mesh(trainer):
-                params = jax.tree.unflatten(
-                    treedef, [normal(s, version * len(leaves) + i) for i, s in enumerate(leaves)]
-                )
-            jax.block_until_ready(params)
+                return jax.block_until_ready(jax.tree.map(lambda x: x * 1.0, params))
+
+        def push(names, version):
+            pushed = fresh()
             t = time.perf_counter()
-            engine.update_weights(params, version).result()
-            jax.block_until_ready(engine._state)
-            seconds.append(time.perf_counter() - t)
-        engine.stop()
+            futures = [engines[k].update_weights(pushed, version) for k in names]
+            for f in futures:
+                f.result()
+            jax.block_until_ready([engines[k]._state for k in names])
+            return time.perf_counter() - t
+
+        push(list(engines), 1)  # compiles every engine's cuts and assemblies
+        tp2 = push(["tp2"], 2)
+        one = push(["tp1a"], 3)
+        # Lift what is live on the trainer devices above every earlier peak, so the push's shows.
+        ballast, before = [], []
+        for device in trainer.devices.flat:
+            stats = device.memory_stats()
+            n = stats["peak_bytes_in_use"] - stats["bytes_in_use"] + 2**30
+            ballast.append(jax.device_put(np.zeros(n, np.uint8), device))
+            before.append(device.memory_stats()["bytes_in_use"])
+        both = push(["tp1a", "tp1b"], 4)
+        grew = [
+            d.memory_stats()["peak_bytes_in_use"] - b for d, b in zip(trainer.devices.flat, before)
+        ]
+        for engine in engines.values():
+            engine.stop()
         gb = sum(x.nbytes for x in jax.tree.leaves(params)) / 1e9
-        print(f"TP2 push of {gb:.1f} GB from the trainer's devices: {seconds[1]:.2f} s (first {seconds[0]:.2f} s)")
-        with jax.set_mesh(engine_mesh):
-            for x, s in zip(jax.tree.leaves(params), jax.tree.leaves(specs)):
-                want = jax.device_put(x, s.sharding)
-                self.assertTrue(bool(jnp.array_equal(_put(x, s.sharding), want)))
-                want.delete()
-        self.assertLess(seconds[1], 1.0)
+        print(
+            f"push of {gb:.1f} GB of float32 FSDP shards: TP2 engine {tp2:.2f} s, one TP1 engine "
+            f"{one:.2f} s, two TP1 engines at once {both:.2f} s; trainer devices grew by "
+            f"{max(grew) / 2**30:.2f} GiB"
+        )
+        abstract = engines["tp2"]._abstract
+        state = jax.tree.map(lambda x: x, abstract)
+        nnx.replace_by_pure_dict(state, params)
+        with jax.set_mesh(meshes["tp2"]):
+            for x, a in zip(jax.tree.leaves(state), jax.tree.leaves(abstract)):
+                want = jax.device_put(np.asarray(x).astype(a.dtype), a.sharding)
+                self.assertTrue(bool(jnp.array_equal(_put(x, a.sharding, a.dtype), want)))
+        self.assertLess(tp2, 1.0)
+        self.assertLess(both, 1.5 * one)
+        # The largest leaf's bfloat16 pieces for both engines: the embedding and the head, 1 GiB
+        # each per trainer device and engine; a replicated bfloat16 model would be ~7 GiB.
+        self.assertLess(max(grew), 2.5 * 2**30)
+
+    def test_push_while_decoding(self):
+        """RL's 9B layout: FSDP shards on four devices, two TP2 engines on the other four that
+        never stop decoding. A push waits for at most the one decode call in flight."""
+        if jax.device_count() != 8:
+            self.skipTest("eight-device test")
+        devices = jax.devices()
+        axes = ("tp", "fsdp", "dp")
+        trainer = jax.make_mesh((1, 4, 1), axes, devices=devices[:4])
+        cfg = _nine_b_shaped()
+        with jax.set_mesh(trainer):
+            model = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=4, dp_size=1)[0]
+        params = nnx.to_pure_dict(nnx.state(model))
+        del model
+        engine_cfg = EngineConfig(
+            num_pages=512,
+            max_context=8192,
+            decode_steps=8,
+            decode_buckets=(32,),
+            extend_buckets=(512,),
+            eos_token_ids=(0,),
+            pad_id=1,
+            max_group=32,
+            max_sessions=32,
+        )
+        engines = [
+            _engine(_engine_replica(params, cfg, jax.make_mesh((2, 1, 1), axes, devices=d)), engine_cfg)
+            for d in (devices[4:6], devices[6:8])
+        ]
+        for engine in engines:
+            engine.start()
+        rng = np.random.default_rng(0)
+
+        def decode(engine):  # 32 sessions decoding 4k tokens each, all the time
+            return engine.generate(
+                Request(rng.integers(10, 50000, 256).tolist(), _keys(rng, 32), [4096] * 32, [1.0] * 32)
+            )
+
+        results = []
+        for version in (1, 2, 3):  # the first push compiles the cuts and assemblies
+            busy = [decode(e) for e in engines]
+            time.sleep(2.0)
+            with jax.set_mesh(trainer):
+                pushed = jax.block_until_ready(jax.tree.map(lambda x: x * 1.0, params))
+            t = time.perf_counter()
+            futures = [e.update_weights(pushed, version) for e in engines]
+            done = [f.result() for f in futures]
+            results.append((time.perf_counter() - t, done))
+            for e, fs in zip(engines, busy):
+                for f in fs:
+                    e.release(f.result().session)
+        for engine in engines:
+            engine.stop()
+        for seconds, done in results:
+            print(f"push to two decoding TP2 engines: {seconds:.2f} s", done)
+        seconds, done = results[-1]
+        self.assertLess(seconds, 1.5)
+        self.assertTrue(all(d["wait_s"] < 0.5 and d["queue_s"] < 0.5 for d in done))
 
 
 @requires_real_weights

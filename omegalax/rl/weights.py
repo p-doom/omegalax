@@ -6,12 +6,13 @@ import time
 from typing import Sequence
 
 import jax
+import numpy as np
 from flax import nnx
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import NamedSharding
 
 from omegalax.distributed.mesh import mesh_rules
 from omegalax.engine import Engine
-from omegalax.engine.engine import _inference_layout
+from omegalax.engine.engine import _inference_layout, _put
 from omegalax.models.qwen3.loader import create_qwen3_from_safetensors
 from omegalax.models.qwen3_5.loader import create_qwen3_5_from_safetensors
 from omegalax.models.qwen3_5.model import Qwen3_5ForCausalLM
@@ -55,63 +56,59 @@ def load_causal_lm(path: str, mesh: jax.sharding.Mesh) -> tuple[nnx.Module, obje
     return model, cfg
 
 
-def _abstract(cfg, mesh: jax.sharding.Mesh) -> tuple[nnx.Module, dict]:
-    """Abstract model for ``cfg`` on ``mesh`` and its pure-dict ``NamedSharding`` tree."""
+def engine_replica(params: dict, cfg, mesh: jax.sharding.Mesh) -> nnx.Module:
+    """``params`` (the trainer's pure dict, FSDP-sharded on its own devices) as a model on
+    ``mesh`` in the engine's inference dtypes, built device to device piece by piece like a
+    weight push (``Engine.update_weights``)."""
+    cfg = text_api.align_config_to_mesh(cfg, mesh)
     with mesh_rules(mesh):
         abstract = nnx.eval_shape(lambda: _model_class(cfg)(cfg, rngs=nnx.Rngs(0)))
-        specs = nnx.to_pure_dict(nnx.get_partition_spec(nnx.state(abstract)))
-    return abstract, jax.tree.map(lambda spec: NamedSharding(mesh, spec), specs)
-
-
-def engine_replica(params: dict, cfg, mesh: jax.sharding.Mesh) -> tuple[nnx.Module, dict]:
-    """A copy of ``params`` (``WeightSync.gather`` output) as a model on ``mesh``, with the
-    sharding tree that later weight pushes to it must use."""
-    cfg = text_api.align_config_to_mesh(cfg, mesh)
-    abstract, shardings = _abstract(cfg, mesh)
-    state = nnx.state(abstract)
-    nnx.replace_by_pure_dict(state, jax.device_put(params, shardings))
-    model = nnx.merge(nnx.graphdef(abstract), state)
+        specs = jax.tree.leaves(nnx.get_partition_spec(nnx.state(abstract)))
+    state = jax.tree.map(lambda x: x, nnx.state(abstract))
+    nnx.replace_by_pure_dict(state, params)
+    layout = _inference_layout(abstract, state, int(mesh.shape["tp"]))
+    leaves = [
+        jax.block_until_ready(_put(x, NamedSharding(mesh, spec), dtype))
+        for x, spec, (dtype, _, _) in zip(jax.tree.leaves(state), specs, layout)
+    ]
+    model = nnx.merge(nnx.graphdef(abstract), jax.tree.unflatten(jax.tree.structure(state), leaves))
     _finalize_q_shardings(model, mesh)
-    return model, shardings
+    return model
 
 
 class WeightSync:
-    """Trainer params -> engines. One jitted program casts every leaf to the engine's inference
-    dtype and replicates it on the trainer mesh; one ``device_put`` per engine then copies it
-    device to device. (An FSDP-sharded array crossing meshes goes through the host, ~30x slower.)
-    Engines built by ``engine_replica`` hold the same dtypes, so their own cast is the identity
-    (they still regroup DeltaNet qkv channels per TP shard on every update).
-    """
+    """Trainer params -> engines with no copy of the model on the trainer devices. Each engine
+    assembles its shards from the trainer's FSDP shards: every piece is cast to the engine's
+    inference dtype on the trainer device that holds it and copied device to device
+    (``Engine.update_weights``); the engines' threads do this at once, one leaf at a time each.
+    Engines built by ``engine_replica`` hold the inference dtypes, so their own cast is the
+    identity (they still regroup DeltaNet qkv channels per TP shard on every update)."""
 
     def __init__(self, graphdef: nnx.GraphDef, params: nnx.State):
-        mesh = jax.tree.leaves(params)[0].sharding.mesh
-        pure = nnx.to_pure_dict(params)
         model = nnx.merge(graphdef, params)
         layout = _inference_layout(model, nnx.state(model), 1)
-        dtypes = jax.tree.unflatten(jax.tree.structure(pure), [d for d, _, _ in layout])
-        self.mesh = mesh
-        self._gather = jax.jit(
-            lambda p: jax.tree.map(lambda x, d: x.astype(d), p, dtypes),
-            out_shardings=jax.tree.map(lambda _: NamedSharding(mesh, P()), pure),
-        )
+        self.mesh = jax.tree.leaves(params)[0].sharding.mesh
+        self._dtypes = [d for d, _, _ in layout]
         self.engines: list[Engine] = []
-        self.shardings: list[dict] = []
 
-    def gather(self, params: nnx.State) -> dict:
-        with jax.set_mesh(self.mesh):
-            return self._gather(nnx.to_pure_dict(params))
-
-    def add(self, engine: Engine, shardings: dict) -> None:
+    def add(self, engine: Engine) -> None:
         self.engines.append(engine)
-        self.shardings.append(shardings)
 
     def push(self, params: nnx.State, version: int) -> dict[str, float]:
         t0 = time.perf_counter()
-        inference = jax.block_until_ready(self.gather(params))
-        t1 = time.perf_counter()
-        # The engine places each shard device to device; a device_put here would route the
-        # replicated arrays onto a TP engine through the host.
-        futures = [engine.update_weights(inference, version) for engine in self.engines]
-        for f in futures:
-            f.result()
-        return {"sync/gather_s": t1 - t0, "sync/total_s": time.perf_counter() - t0}
+        pure = nnx.to_pure_dict(params)
+        futures = [engine.update_weights(pure, version) for engine in self.engines]
+        metrics = {}
+        for i, f in enumerate(futures):
+            for k, v in f.result().items():
+                if k != "version":
+                    metrics[f"sync/engine{i}/{k}"] = v
+        metrics["sync/total_s"] = time.perf_counter() - t0
+        return metrics
+
+    def snapshot(self, params: nnx.State) -> dict:
+        """The policy in inference dtypes in host memory, one leaf at a time."""
+        pure = nnx.to_pure_dict(params)
+        with jax.set_mesh(self.mesh):
+            leaves = [np.asarray(x.astype(d)) for x, d in zip(jax.tree.leaves(pure), self._dtypes)]
+        return jax.tree.unflatten(jax.tree.structure(pure), leaves)

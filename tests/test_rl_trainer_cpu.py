@@ -24,7 +24,7 @@ from omegalax.models.sharding_runtime import set_attn_backend
 from omegalax.rl import checkpoint
 from omegalax.rl.rollout import Sample
 from omegalax.rl.trainer import TrainConfig, Trainer, _linear_dot
-from omegalax.rl.weights import WeightSync, _abstract, sub_mesh
+from omegalax.rl.weights import WeightSync, sub_mesh
 from omegalax.text import api as text_api
 
 
@@ -251,11 +251,11 @@ class WeightSyncTest(absltest.TestCase):
             def update_weights(self, params, version):
                 self.params = params
                 f = Future()
-                f.set_result(None)
+                f.set_result({"version": version})
                 return f
 
         engine = Recorder()
-        sync.add(engine, _abstract(cfg, sub_mesh(jax.devices()[2:3], 1, 1, 1))[1])
+        sync.add(engine)
         sync.push(params, 1)
         # Placement is the engine's (device to device); pre-placed arrays went through the host.
         self.assertEqual({x.sharding.mesh for x in jax.tree.leaves(engine.params)}, {sync.mesh})

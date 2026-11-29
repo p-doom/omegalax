@@ -19,6 +19,7 @@ from pathlib import Path
 
 from absl import app, flags
 import jax
+from flax import nnx
 import jax.numpy as jnp
 import numpy as np
 from transformers import AutoTokenizer
@@ -60,7 +61,11 @@ flags.DEFINE_bool("host_optimizer", False, "Keep the float32 master and Adam sta
 flags.DEFINE_integer("num_pages", 32768, "KV pages per engine (64 tokens each).")
 flags.DEFINE_integer("max_sessions", 256, "Concurrent sessions per engine.")
 flags.DEFINE_integer("decode_steps", 8, "Decode steps per engine device call.")
-flags.DEFINE_list("decode_buckets", ["16", "32", "64", "128", "256"], "Engine decode batch buckets.")
+flags.DEFINE_list(
+    "decode_buckets", [],
+    "Engine decode batch buckets (default: 16, every 32 rows, --max_sessions). Coarse buckets pad: "
+    "16,32,64,128,264 left 36 % of decode row-steps empty at 264 sessions.",
+)
 flags.DEFINE_list("extend_buckets", ["512", "1024", "2048", "4096", "8192"], "Engine extend token buckets.")
 flags.DEFINE_enum("env", "math", ["math", "python_tool"], "Single-turn math, or math with a Python tool.")
 flags.DEFINE_bool("thinking", None, "Thinking mode (deepscaler grading) or not (last \\boxed).", required=True)
@@ -149,7 +154,8 @@ def main(argv):
         num_pages=FLAGS.num_pages,
         max_context=max_context,
         decode_steps=FLAGS.decode_steps,
-        decode_buckets=tuple(int(x) for x in FLAGS.decode_buckets),
+        decode_buckets=tuple(int(x) for x in FLAGS.decode_buckets)
+        or tuple(sorted({16, *range(32, FLAGS.max_sessions, 32), FLAGS.max_sessions})),
         extend_buckets=tuple(int(x) for x in FLAGS.extend_buckets),
         eos_token_ids=eos,
         pad_id=pad,
@@ -157,11 +163,11 @@ def main(argv):
         max_sessions=FLAGS.max_sessions,
     )
     sync = WeightSync(trainer.graphdef, trainer.params)
-    params = sync.gather(trainer.params)
+    params = nnx.to_pure_dict(trainer.params)
     for i in range(ne):
         mesh = sub_mesh(devices[nt + i * tp : nt + (i + 1) * tp], tp, 1, 1)
-        replica, shardings = engine_replica(params, cfg, mesh)
-        sync.add(Engine(replica, ecfg), shardings)
+        replica = engine_replica(params, cfg, mesh)
+        sync.add(Engine(replica, ecfg))
         del replica
     del params
     engines = sync.engines

@@ -89,7 +89,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
               eval_tasks: list[dict], cfg: LoopConfig, log, dump, save, checkpoint, start: dict):
     """Trains from ``trainer.version`` to ``cfg.num_steps``; ``log`` receives each step's metrics and
     each evaluation (started before the first step and after every ``eval_every`` steps), ``dump`` the
-    trained samples of every ``dump_every``-th step, ``save`` the policy (``sync.gather`` output) after
+    trained samples of every ``dump_every``-th step, ``save`` the policy (``sync.snapshot`` output, host arrays) after
     every ``save_every``-th step and ``checkpoint`` the loop state after every ``ckpt_every``-th
     (0: never). ``start`` is a loop state: groups consumed, dropped counts and training wall clock.
     Groups in flight at a checkpoint are not saved; a resumed run regenerates them in launch order."""
@@ -128,7 +128,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         metrics.update(sync.push(trainer.params, trainer.version))
         if cfg.save_every and trainer.version % cfg.save_every == 0:
             t = time.perf_counter()
-            save(trainer.version, sync.gather(trainer.params))
+            save(trainer.version, sync.snapshot(trainer.params))
             metrics["save_s"] = time.perf_counter() - t
         if cfg.ckpt_every and trainer.version % cfg.ckpt_every == 0:
             t = time.perf_counter()
