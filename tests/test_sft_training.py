@@ -1,24 +1,14 @@
 """Smoke tests for SFT training loops and shard_batch_dict."""
 
-import contextlib
-import json
 import os
-from pathlib import Path
-import tempfile
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 from absl.testing import absltest
 
+import grain
 import numpy as np
 
-from omegalax.data.grain_pipeline import (
-    build_chunk_index,
-    compile_jsonl_to_arrayrecord,
-    make_grain_iterator,
-    make_grain_multiprocessing_options,
-    make_grain_read_options,
-)
 from omegalax.distributed.mesh import ensure_mesh
 from omegalax.models.qwen3_vl.config import make_vl_config
 from omegalax.models.qwen3_vl.model import get_rope_index
@@ -93,102 +83,9 @@ def _make_multimodal_qwen3_vl_smoke_batch(seq_len: int = 8) -> dict[str, np.ndar
     }
 
 
-def _to_jsonable(value):
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, dict):
-        return {k: _to_jsonable(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_to_jsonable(v) for v in value]
-    return value
-
-
-def _restore_arrays(value):
-    if isinstance(value, list):
-        if not value:
-            return np.asarray(value)
-        if not any(isinstance(item, dict) for item in value):
-            return np.asarray(value)
-        return [_restore_arrays(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _restore_arrays(item) for key, item in value.items()}
-    return value
-
-
 def _make_grain_batch_iter(batch: dict[str, np.ndarray]):
-    with tempfile.TemporaryDirectory() as tmpdir:
-        src = Path(tmpdir) / "train.jsonl"
-        src.write_text(
-            json.dumps(
-                {
-                    "messages": [{"role": "user", "content": "stub"}],
-                    "batch": _to_jsonable(batch),
-                }
-            )
-            + "\n"
-        )
-        payload = compile_jsonl_to_arrayrecord(src, Path(tmpdir) / "payload", records_per_shard=1)
-        compiled = build_chunk_index(
-            payload,
-            Path(tmpdir) / "chunked",
-            max_length=1,
-            measure_message=lambda message: 1,
-            records_per_shard=1,
-        )
-        iterator = make_grain_iterator(
-            compiled,
-            batch_size=1,
-            batch_fn=lambda records: _restore_arrays(records[0]["batch"]),
-            shuffle=False,
-            seed=0,
-            read_options=make_grain_read_options(num_threads=1, prefetch_buffer_size=1),
-            multiprocessing_options=make_grain_multiprocessing_options(
-                num_workers=0, per_worker_buffer_size=1
-            ),
-        )
-        yield from iterator
-
-
-@contextlib.contextmanager
-def _grain_iter_ctx(batch: dict[str, np.ndarray]):
-    """Yield a checkpointable Grain iterator (not a generator wrapper).
-
-    The trainer's checkpoint save path needs the underlying ``grain.DatasetIterator``
-    (not a ``yield from`` wrapper) so its position can be serialized via the
-    registered Grain checkpoint handler. The ArrayRecord files must outlive the
-    iterator, so the tempdir is owned by this context manager.
-    """
-    with tempfile.TemporaryDirectory() as tmpdir:
-        src = Path(tmpdir) / "train.jsonl"
-        src.write_text(
-            json.dumps(
-                {
-                    "messages": [{"role": "user", "content": "stub"}],
-                    "batch": _to_jsonable(batch),
-                }
-            )
-            + "\n"
-        )
-        payload = compile_jsonl_to_arrayrecord(src, Path(tmpdir) / "payload", records_per_shard=1)
-        compiled = build_chunk_index(
-            payload,
-            Path(tmpdir) / "chunked",
-            max_length=1,
-            measure_message=lambda message: 1,
-            records_per_shard=1,
-        )
-        iterator = make_grain_iterator(
-            compiled,
-            batch_size=1,
-            batch_fn=lambda records: _restore_arrays(records[0]["batch"]),
-            shuffle=False,
-            seed=0,
-            read_options=make_grain_read_options(num_threads=1, prefetch_buffer_size=1),
-            multiprocessing_options=make_grain_multiprocessing_options(
-                num_workers=0, per_worker_buffer_size=1
-            ),
-        )
-        yield iterator
+    """A Grain iterator over the one prebuilt ``batch``, as ``run_sft`` consumes its data."""
+    return iter(grain.MapDataset.source([batch]).to_iter_dataset())
 
 
 class ShardBatchDictTest(absltest.TestCase):

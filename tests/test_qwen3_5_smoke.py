@@ -28,6 +28,7 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
 from omegalax.models.qwen3_5.params import create_qwen3_5_from_safetensors
 
 from tests.logits_assert import assert_logits_close
+from tests.xla_attention import on_xla
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
@@ -117,6 +118,7 @@ class Qwen3_5WeightsTest(absltest.TestCase):
             fsdp_size=1,
             dp_size=1,
         )
+        on_xla(cls.jax_model)
 
         torch_dtype = _JNP_TO_TORCH[cls.jax_cfg.text_config.dtype]
         cls.hf_model = hf_model.to(torch_dtype)
