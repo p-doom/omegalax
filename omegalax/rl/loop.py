@@ -166,6 +166,14 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
     launched, done = {}, {}  # launched and not consumed: gid -> version pushed at launch; completed: gid -> group
     watermark, consumed_above, skip = start["next_gid"], set(start["consumed_above"]), set(start["consumed_above"])
     producer = asyncio.create_task(produce())
+    occupancy = []  # per second: groups generating on each engine, completed groups awaiting a batch
+
+    async def sample_occupancy():
+        while True:
+            occupancy.append((list(load), len(done) + ready.qsize()))
+            await asyncio.sleep(1.0)
+
+    sampler = asyncio.create_task(sample_occupancy())
     dropped = start["dropped_error"]
     errors = []
 
@@ -219,6 +227,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         totals = _engine_totals(engines)
         decode_s, extend_s, decode_tokens, row_steps, extend_tokens, decode_calls, *_ = totals - totals0
         evictions = totals[6:]
+        occupancy.append((list(load), len(done) + ready.qsize()))  # a step shorter than the sampling period
         metrics.update(summarize(samples))
         metrics.update(env.stats())
         metrics.update({
@@ -249,8 +258,13 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
             "engine/evict_waiting": int(evictions[1]),
             "engine/evicted_tokens": int(evictions[2]),
             "groups/outstanding": len(running) + ready.qsize(),
+            # Means over the step's per-second samples: groups in rollout per engine (generating or in a tool
+            # call) and completed groups waiting for a batch; both hold in-flight slots.
+            "groups/generating_per_engine": np.mean([o[0] for o in occupancy], axis=0).round(1).tolist(),
+            "groups/awaiting_batch": round(float(np.mean([o[1] for o in occupancy])), 1),
         })
         totals0, t_prev = totals, now
+        occupancy.clear()
         log(metrics)
         if (step + 1) % cfg.eval_every == 0:
             evals.append(asyncio.create_task(eval_at(step + 1)))
@@ -258,6 +272,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
             print(f"step {step + 1} sample errors (first): {errors[:3]}", flush=True)
             errors.clear()
     producer.cancel()
+    sampler.cancel()
     await asyncio.gather(*evals)
     for t in list(running):
         t.cancel()
