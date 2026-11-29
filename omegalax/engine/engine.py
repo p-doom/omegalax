@@ -972,13 +972,13 @@ class Engine:
         tok_KB, logp_KB, valid_KB = (np.asarray(x) for x in call.out)
         self.stats["decode_s"] += time.perf_counter() - t
         counts = valid_KB.sum(axis=0)
-        self.stats["decode_tokens"] += int(counts.sum())
         for b, (s, turn) in enumerate(call.rows):
             turn.inflight -= 1
             if s.turn is not turn:
                 self.stats["decode_masked_rows"] += 1
                 continue
             n = int(counts[b])
+            self.stats["decode_tokens"] += n
             s.length += n
             self._record(s, tok_KB[:n, b].tolist(), logp_KB[:n, b].tolist(), call.version)
 
