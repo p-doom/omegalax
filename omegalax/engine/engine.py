@@ -306,7 +306,6 @@ class Engine:
         self._linear = len(self._pool_specs) != sum(hasattr(x, "attn") for x in layers)
         self._block_q = EXTEND_TILE
         self._align = max(self._block_q, _DELTANET_CHUNK if self._linear else 1)
-        self._fork_slack = cfg.max_group * S
         self._free_slots = list(range(num_slots - 1, steps.TRASH_SLOT, -1))
         self._carry_shape = (num_slots, 3)
         self._pools = None
@@ -671,22 +670,16 @@ class Engine:
     def _step_extend(self) -> None:
         cap = self.cfg.extend_buckets[-1]
         S, A = self.cfg.page_size, self._align
-        items, used, rows, forks = [], 0, 0, 0
+        items, used, rows = [], 0, 0
         while self._extend_queue:
             s = self._extend_queue[0]
             todo = len(s.tokens) - s.length
             room = (cap - used) // A * A
             take = todo if -(-todo // A) * A <= room else room // max(A, S) * max(A, S)
             final = take == todo
-            new_forks = len(s.forks) if final else 0
-            new_rows = 1 + new_forks if final else 0
-            # At most max_group forks per extend bounds both the forks' KV page-tail writes
-            # (_fork_slack) and the DeltaNet state writes (W in _linear_extend).
-            if (
-                take <= 0
-                or rows + new_rows > self.cfg.extend_rows
-                or forks + new_forks > self.cfg.max_group
-            ):
+            new_rows = 1 + len(s.forks) if final else 0
+            # Only tokens and rows bound an extend; _forks(T) sizes the forks' writes to match.
+            if take <= 0 or rows + new_rows > self.cfg.extend_rows:
                 break
             if not s.admitted:
                 if not self._admissible(s):
@@ -700,7 +693,6 @@ class Engine:
             items.append((s, s.length, s.length + take, final))
             used += -(-take // A) * A
             rows += new_rows
-            forks += new_forks
         if not items:
             if not any(x.admitted for x in self._sessions.values()):
                 raise OutOfPages(
@@ -733,11 +725,16 @@ class Engine:
         fork.admitted = True
         self._alloc(fork, len(lead.tokens))
 
+    def _forks(self, T: int) -> int:
+        """The most forks an extend of ``T`` tokens carries: fewer than ``extend_rows`` rows, and
+        each forked lead takes at least ``_align`` of the tokens."""
+        return min(self.cfg.extend_rows, T // self._align * (self.cfg.max_group - 1))
+
     def _extend_inputs(self, items, T: int):
         S, Q, A = self.cfg.page_size, self._block_q, self._align
         N = T // Q
         R = self.cfg.extend_rows
-        W = T + self._fork_slack
+        W = T + self._forks(T) * S  # a fork's private copy of the prompt's partial last page
         tokens = np.zeros(T, np.int32)
         positions = np.zeros(T, np.int32)
         write_src = np.arange(W, dtype=np.int32) % T
@@ -792,7 +789,7 @@ class Engine:
         """DeltaNet metadata for the packed batch; see ``omegalax.models.qwen3_5.cache``."""
         K, A, C = self._conv_k, self._align, _DELTANET_CHUNK
         K1 = K - 1
-        W = T // A + self.cfg.max_group
+        W = T // A + self._forks(T)
         zero_row = T + steps.ZERO_SLOT * K1
         F = T // A * K1
         valid = np.zeros(T, bool)

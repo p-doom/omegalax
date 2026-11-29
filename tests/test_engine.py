@@ -195,8 +195,8 @@ class _EngineTest:
             self.engine.release(sid)
 
     def test_forked_groups_share_extends(self):
-        """Forked groups submitted while the engine is busy share extends; together they carry
-        more forks than one extend may and more decoding sessions than the largest bucket."""
+        """Forked groups submitted while the engine is busy share one extend, though together they
+        carry more forks than max_group, and decode in more sessions than the largest bucket."""
         rng = np.random.default_rng(3)
         n = self.cfg.max_group - 1
         prompts = [self._chat(text) for text in PROMPTS[:3]]
@@ -215,7 +215,8 @@ class _EngineTest:
                 seqs[c.session] = prompt + c.tokens
                 scored[c.session] = [(len(prompt) + i, lp) for i, lp in enumerate(c.logprobs)]
         print(dict(self.engine.stats))
-        self.assertLess(self.engine.stats["extend_calls"], 1 + len(groups))
+        # The busy request's extend, then one for every group: only tokens and rows split extends.
+        self.assertEqual(self.engine.stats["extend_calls"], 2)
         self._assert_logp_close(self._logp_errors(seqs, scored))
         for sid in seqs:
             self.engine.release(sid)
