@@ -36,6 +36,8 @@ class TrainConfig:
     logit_tile_tokens: int
     pad_id: int
     host_optimizer: bool
+    # The sampling temperature: the trainer scores the distribution the engine samples from.
+    temperature: float
 
 
 def _metric_sums(logp_BT, entropy_BT, log_ratio_BT, clipped_BT, mask_BT, fresh_BT):
@@ -177,6 +179,7 @@ class Trainer:
             model.output_weight(),
             tokens_BT,
             -(-B * T // self.cfg.logit_tile_tokens),
+            self.cfg.temperature,
             self.model_cfg.shd_cfg.logits_btv,
         )
 

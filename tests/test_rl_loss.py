@@ -47,21 +47,24 @@ class PolicyLossTest(absltest.TestCase):
 
 
 class TokenLogprobsTest(absltest.TestCase):
-    def test_matches_dense_log_softmax_for_every_tiling(self):
+    def test_matches_dense_tempered_log_softmax_for_every_tiling(self):
         rng = np.random.default_rng(0)
         B, T, D, V = 2, 11, 8, 32
         hidden = jnp.asarray(rng.normal(size=(B, T, D)), jnp.float32)
         head = jnp.asarray(rng.normal(size=(D, V)), jnp.float32)
         tokens = jnp.asarray(rng.integers(0, V, size=(B, T)), jnp.int32)
         logits = jnp.einsum("BTD,DV->BTV", hidden, head)
-        ref = jnp.take_along_axis(jax.nn.log_softmax(logits[:, :-1]), tokens[:, 1:, None], -1)[..., 0]
-        p = jax.nn.softmax(logits[:, :-1])
-        ref_entropy = -jnp.sum(p * jnp.log(p), -1)
-        for tiles in (1, 3, 10):
-            logp, entropy = token_logprobs(hidden, head, tokens, tiles)
-            np.testing.assert_allclose(np.asarray(logp[:, 1:]), np.asarray(ref), atol=1e-5)
-            np.testing.assert_allclose(np.asarray(entropy[:, 1:]), np.asarray(ref_entropy), atol=1e-5)
-            np.testing.assert_array_equal(np.asarray(logp[:, 0]), 0.0)
+        # The engine samples from softmax(logits / temperature); the trainer must score that distribution.
+        for temperature in (1.0, 0.7):
+            z = logits[:, :-1] / temperature
+            ref = jnp.take_along_axis(jax.nn.log_softmax(z), tokens[:, 1:, None], -1)[..., 0]
+            p = jax.nn.softmax(z)
+            ref_entropy = -jnp.sum(p * jnp.log(p), -1)
+            for tiles in (1, 3, 10):
+                logp, entropy = token_logprobs(hidden, head, tokens, tiles, temperature)
+                np.testing.assert_allclose(np.asarray(logp[:, 1:]), np.asarray(ref), atol=1e-5)
+                np.testing.assert_allclose(np.asarray(entropy[:, 1:]), np.asarray(ref_entropy), atol=1e-5)
+                np.testing.assert_array_equal(np.asarray(logp[:, 0]), 0.0)
 
 
 class TrainerTest(absltest.TestCase):
@@ -76,7 +79,7 @@ class TrainerTest(absltest.TestCase):
         trainer = Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.0, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1e9,
             eps_low=0.2, eps_high=0.28, tokens_per_microbatch=64, row_tokens=64,
-            logit_tile_tokens=64, pad_id=0, host_optimizer=False,
+            logit_tile_tokens=64, pad_id=0, host_optimizer=False, temperature=1.0,
         ))
         rng = np.random.default_rng(0)
         samples = []
