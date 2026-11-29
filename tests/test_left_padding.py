@@ -21,27 +21,34 @@ PADS = (3, 0)
 
 class LeftPaddingTest(parameterized.TestCase):
     @parameterized.named_parameters(
-        ("qwen3", text_api, "qwen3-smoke"),
-        ("qwen3_moe", text_api, "qwen3-smoke-moe"),
-        ("qwen3_5", text_api, "qwen3.5-smoke"),
-        ("qwen3_vl", vlm_api, "qwen3-vl-smoke"),
-        ("qwen3_vl_moe", vlm_api, "qwen3-vl-smoke-moe"),
+        ("qwen3", text_api, "qwen3-smoke", jnp.float32),
+        ("qwen3_moe", text_api, "qwen3-smoke-moe", jnp.float32),
+        ("qwen3_5", text_api, "qwen3.5-smoke", jnp.float32),
+        # bf16 too: pads shifting the real tokens' positions changes bf16 rope rounding.
+        ("qwen3_5_bf16", text_api, "qwen3.5-smoke", jnp.bfloat16),
+        ("qwen3_vl", vlm_api, "qwen3-vl-smoke", jnp.float32),
+        ("qwen3_vl_moe", vlm_api, "qwen3-vl-smoke-moe", jnp.float32),
     )
-    def test_pads_are_invisible(self, api, model_id):
-        # f32: the smoke configs compute in bf16, where "same hidden states" is only a loose check.
-        cfg = dataclasses.replace(api.resolve_config(model_id), dtype=jnp.float32)
+    def test_pads_are_invisible(self, api, model_id, dtype):
+        # f32 elsewhere: bf16 matmul rounding makes "same hidden states" only a loose check.
+        cfg = dataclasses.replace(api.resolve_config(model_id), dtype=dtype)
         model, cfg = api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=1, dp_size=1)
         set_attn_backend(model, text_backend="xla")
 
         rng = np.random.RandomState(0)
         rows = [rng.randint(1, 1000, T - pads).astype(np.int32) for pads in PADS]
         padded_BT = np.stack([np.pad(row, (pads, 0)) for row, pads in zip(rows, PADS)])
-        hidden_BTD, _ = api.forward(model, jnp.asarray(padded_BT), PAD_ID, cfg)
+        # A GPU runs f32 matmuls in TF32 by default, whose rounding depends on the shape.
+        with jax.default_matmul_precision("highest"):
+            hidden_BTD, _ = api.forward(model, jnp.asarray(padded_BT), PAD_ID, cfg)
+            alone = [api.forward(model, jnp.asarray(row[None]), PAD_ID, cfg)[0] for row in rows]
 
-        for b, (row, pads) in enumerate(zip(rows, PADS)):
-            alone_TD, _ = api.forward(model, jnp.asarray(row[None]), PAD_ID, cfg)
+        for b, (alone_TD, pads) in enumerate(zip(alone, PADS)):
             np.testing.assert_allclose(
-                np.asarray(hidden_BTD[b, pads:]), np.asarray(alone_TD[0]), atol=1e-5, rtol=1e-5
+                np.asarray(hidden_BTD[b, pads:], np.float32),
+                np.asarray(alone_TD[0], np.float32),
+                atol=1e-5,
+                rtol=1e-5,
             )
 
 
