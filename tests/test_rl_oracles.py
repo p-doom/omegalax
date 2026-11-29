@@ -35,30 +35,31 @@ class _CompileLog(logging.Handler):
 
 @requires_real_weights
 class RLOracleTest(absltest.TestCase):
-    """Trainer on an FSDP mesh of two devices, one engine on a third."""
+    """Trainer on an FSDP mesh of the first ``TRAINER`` devices, one engine of ``ENGINE_TP`` devices after them."""
 
-    MODEL_ID = "Qwen/Qwen3.5-0.8B"
+    MODEL_ID, TRAINER, ENGINE_TP = "Qwen/Qwen3.5-0.8B", 2, 1
 
     @classmethod
     def setUpClass(cls):
         devices = jax.devices()
-        assert len(devices) >= 3, "needs 3 devices"
+        assert len(devices) >= cls.TRAINER + cls.ENGINE_TP, f"needs {cls.TRAINER + cls.ENGINE_TP} devices"
         path = snapshot_download(cls.MODEL_ID)
         cls.tok = AutoTokenizer.from_pretrained(path)
         eos = cls.tok.convert_tokens_to_ids("<|im_end|>")
         cls.pad = cls.tok.convert_tokens_to_ids("<|endoftext|>")
-        model, cfg = load_causal_lm(path, sub_mesh(devices[:2], 1, 2, 1))
+        model, cfg = load_causal_lm(path, sub_mesh(devices[: cls.TRAINER], 1, cls.TRAINER, 1))
         cls.trainer = Trainer(
             model,
             cfg,
             TrainConfig(
                 lr=1e-4, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8,
-                max_grad_norm=1.0, eps_low=0.2, eps_high=0.28, tokens_per_microbatch=5120,
+                max_grad_norm=1.0, eps_low=0.2, eps_high=0.28, tokens_per_microbatch=2560 * cls.TRAINER,
                 row_tokens=2560, logit_tile_tokens=4096, pad_id=cls.pad, host_optimizer=False,
             ),
         )
         cls.sync = WeightSync(cls.trainer.graphdef, cls.trainer.params)
-        replica, shardings = engine_replica(cls.sync.gather(cls.trainer.params), cfg, sub_mesh(devices[2:3], 1, 1, 1))
+        engine_mesh = sub_mesh(devices[cls.TRAINER : cls.TRAINER + cls.ENGINE_TP], cls.ENGINE_TP, 1, 1)
+        replica, shardings = engine_replica(cls.sync.gather(cls.trainer.params), cfg, engine_mesh)
         cls.engine = Engine(
             replica,
             EngineConfig(
@@ -122,10 +123,11 @@ class RLOracleTest(absltest.TestCase):
         self._assert_close(self._errors(self._rollouts(0)), "oracle 1")
 
     def test_2_weight_sync_no_compile_and_matching_logprobs(self):
-        old = jax.tree.map(lambda x: x.copy(), self.sync.gather(self.trainer.params))
-        # Eight samples: rows hold several each, and the batch spans more than one microbatch.
-        samples = self._rollouts(1) + self._rollouts(11)
-        adv = [1.0, -1.0, 0.5, -0.5] * 2
+        # Kept on the engine's devices: at 9B a second bfloat16 replica beside the trainer state does not fit.
+        old = jax.device_put(self.sync.gather(self.trainer.params), self.shardings)
+        # Four samples per trainer device: rows hold several each, and the batch spans more than one microbatch.
+        samples = sum((self._rollouts(seed) for seed in (1, 11, 21, 31)[: self.TRAINER]), [])
+        adv = [1.0, -1.0, 0.5, -0.5] * self.TRAINER
         print("trainer warmup s", self.trainer.warmup())
         counter = _CompileLog()
         logging.getLogger("jax").addHandler(counter)
@@ -149,7 +151,7 @@ class RLOracleTest(absltest.TestCase):
         self.assertTrue(all(v == 2 for s in fresh for v, m in zip(s.versions, s.mask) if m))
         new_errs = self._errors(fresh)
         self._assert_close(new_errs, "oracle 2 after sync")
-        self.engine.update_weights(jax.device_put(old, self.shardings), version=0).result()
+        self.engine.update_weights(old, version=0).result()
         # score() rejects pad, which these stop_at_eos=False rollouts can sample anywhere: score the prefix before it.
         scored = [s.tokens[: s.tokens.index(self.pad)] if self.pad in s.tokens else s.tokens for s in fresh]
         old_ref = self.engine.score(scored).result()
@@ -171,7 +173,7 @@ class RLOracleTest(absltest.TestCase):
         adv = [1.0, -1.0, 0.5, -0.5]
         states = []
         for host in (False, True):
-            model, cfg = load_causal_lm(path, sub_mesh(jax.devices()[:2], 1, 2, 1))
+            model, cfg = load_causal_lm(path, sub_mesh(jax.devices()[: self.TRAINER], 1, self.TRAINER, 1))
             trainer = Trainer(model, cfg, dataclasses.replace(self.trainer.cfg, host_optimizer=host))
             del model
             trainer.warmup()
@@ -239,6 +241,17 @@ class RLOracleTest(absltest.TestCase):
         finally:
             for session in held:
                 self.engine.release(session)
+
+
+class RLOracle9BTP1Test(RLOracleTest):
+    MODEL_ID, TRAINER, ENGINE_TP = "Qwen/Qwen3.5-9B", 4, 1
+
+    def test_3_host_optimizer_matches_device_optimizer(self):
+        self.skipTest("9B runs the device optimizer; two 9B trainer states do not fit beside each other.")
+
+
+class RLOracle9BTP2Test(RLOracle9BTP1Test):
+    ENGINE_TP = 2
 
 
 if __name__ == "__main__":
