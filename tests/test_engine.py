@@ -589,9 +589,16 @@ class PoolSizingTest(absltest.TestCase):
     def test_pool_fills_the_fraction(self):
         if jax.device_count() != 1 or jax.devices()[0].memory_stats() is None:
             self.skipTest("single-device test with memory statistics")
-        mesh = dict(tp_size=1, fsdp_size=1, dp_size=1)
-        model = text_api.init_model("qwen3.5-smoke", jax.random.key(0), **mesh)[0]
-        cfg = EngineConfig(
+        # DeltaNet layers (whose per-slot state the pool shares memory with), in shapes the GPU
+        # kernels take: head_dim % 64 == 0 (extend), head_k_dim == head_v_dim (fused decode).
+        cfg = dataclasses.replace(
+            text_api.resolve_config("qwen3.5-smoke"),
+            head_dim=64,
+            mrope_section=(4, 2, 2),
+            linear_key_head_dim=32,
+        )
+        model = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=1, dp_size=1)[0]
+        engine_cfg = EngineConfig(
             num_pages=0,
             max_context=2048,
             decode_steps=8,
@@ -605,12 +612,12 @@ class PoolSizingTest(absltest.TestCase):
         stats = jax.devices()[0].memory_stats()
         budget = 0.25 * (stats["bytes_limit"] - stats["bytes_in_use"])
         with self.assertRaises(ValueError):
-            fit_num_pages(model, cfg, 1e-9)
-        pages = fit_num_pages(model, cfg, 0.25)
-        engine = _engine(model, dataclasses.replace(cfg, num_pages=pages))
+            fit_num_pages(model, engine_cfg, 1e-9)
+        pages = fit_num_pages(model, engine_cfg, 0.25)
+        engine = _engine(model, dataclasses.replace(engine_cfg, num_pages=pages))
         engine.start()
         pools = [x for pair in engine._pools for x in pair]
-        page = sum(x.nbytes for x in pools if x.shape[0] != cfg.max_sessions + 2) / pages
+        page = sum(x.nbytes for x in pools if x.shape[0] != engine_cfg.max_sessions + 2) / pages
         used = sum(x.nbytes for x in pools)
         self.assertLessEqual(used, budget)
         self.assertGreater(used, budget - page)
