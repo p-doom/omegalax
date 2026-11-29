@@ -321,22 +321,29 @@ def _pool_specs(model: nnx.Module, cfg: EngineConfig, tp: int) -> list:
 
 def fit_num_pages(model: nnx.Module, cfg: EngineConfig, memory_fraction: float) -> int:
     """KV pages that fill ``memory_fraction`` of the memory still free on the model's devices,
-    after its weights and the engine's DeltaNet session slots (SGLang's mem_fraction_static,
-    applied to what the weights leave); the rest is for compiled programs. Raises unless one
+    after its weights, the engine's DeltaNet session slots and one more copy of the model's state
+    (a weight push holds the received params beside the old ones); the rest is for compiled
+    programs (SGLang's mem_fraction_static, applied to what the weights leave). Raises unless one
     ``max_context`` session fits. ``cfg.num_pages`` is ignored."""
-    mesh = jax.tree.leaves(nnx.state(model))[0].sharding.mesh
+    leaves = jax.tree.leaves(nnx.state(model))
+    mesh = leaves[0].sharding.mesh
     tp = mesh.shape["tp"]
     stats = [d.memory_stats() for d in mesh.devices.flat]
     if any(s is None for s in stats):
         raise ValueError(f"No memory statistics on {mesh.devices.flat[0].platform}.")
     free = min(s["bytes_limit"] - s["bytes_in_use"] for s in stats)
+    held = collections.Counter()
+    for x in leaves:
+        for shard in x.addressable_shards:
+            held[shard.device] += shard.data.nbytes
+    push = max(held.values())
 
     def per_device(num_pages):
         specs = _pool_specs(model, dataclasses.replace(cfg, num_pages=num_pages), tp)
         return sum(np.prod(sh) * jnp.dtype(dt).itemsize for x in specs for sh, dt, _ in x) // tp
 
     page = per_device(2) - per_device(1)
-    pages = int((free * memory_fraction - (per_device(1) - page)) // page)
+    pages = int((free * memory_fraction - push - (per_device(1) - page)) // page)
     need = -(-cfg.max_context // cfg.page_size)
     if pages < need:
         raise ValueError(

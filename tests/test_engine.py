@@ -584,7 +584,8 @@ class SettlementTest(absltest.TestCase):
 
 class PoolSizingTest(absltest.TestCase):
     """fit_num_pages sizes the KV pool from the free device memory, as SGLang's
-    mem_fraction_static does, and refuses a pool that cannot hold one max_context session."""
+    mem_fraction_static does, leaving room for a weight push, and refuses a pool that cannot hold
+    one max_context session."""
 
     def test_pool_fills_the_fraction(self):
         if jax.device_count() != 1 or jax.devices()[0].memory_stats() is None:
@@ -610,7 +611,9 @@ class PoolSizingTest(absltest.TestCase):
             max_sessions=8,
         )
         stats = jax.devices()[0].memory_stats()
-        budget = 0.25 * (stats["bytes_limit"] - stats["bytes_in_use"])
+        # A quarter of the free memory, less one more copy of the weights for a push to land in.
+        weights = sum(x.nbytes for x in jax.tree.leaves(nnx.state(model)))
+        budget = 0.25 * (stats["bytes_limit"] - stats["bytes_in_use"]) - weights
         with self.assertRaises(ValueError):
             fit_num_pages(model, engine_cfg, 1e-9)
         pages = fit_num_pages(model, engine_cfg, 0.25)
