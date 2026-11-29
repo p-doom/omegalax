@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import functools
 import itertools
 import queue
 import threading
@@ -157,39 +158,67 @@ def _reorder(x: jax.Array, axis: int, order: np.ndarray) -> jax.Array:
     return x.at[(slice(None),) * axis + (order,)].get(out_sharding=jax.typeof(x).sharding.spec)
 
 
-def _put(x, sharding: NamedSharding) -> jax.Array:
-    """``x`` on ``sharding`` without a host round trip. ``jax.device_put`` goes through the host
-    when no shard of ``x`` has a target shard's exact index, e.g. a replicated trainer array onto
-    a TP-sharded engine on other devices; here each target shard is cut on a device holding its
-    region and copied device to device. A source without such a shard takes ``device_put``."""
-    if not isinstance(x, jax.Array) or x.sharding.device_set == sharding.device_set:
-        return jax.device_put(x, sharding)
-    targets = list(sharding.addressable_devices_indices_map(x.shape).items())
-    sources = [
-        next(((s, r) for s in x.addressable_shards if (r := _within(s.index, i, x.shape))), None)
-        for _, i in targets
-    ]
-    if None in sources:
+def _put(x, sharding: NamedSharding, dtype) -> jax.Array:
+    """``x`` as ``dtype`` on ``sharding``, device to device. ``jax.device_put`` goes through the
+    host when no shard of ``x`` has a target shard's exact index, e.g. FSDP-sharded or replicated
+    trainer arrays onto TP-sharded engine leaves on other devices. Here each target shard is
+    assembled from pieces: the overlap of every source shard holding part of it, cut and cast on
+    that shard's device and copied to the target device. Where several source shards hold the
+    same part (replicas), the one at the target device's id modulo their count serves it, so
+    pushes to several engines spread over the source devices."""
+    if not isinstance(x, jax.Array):
+        return jax.device_put(np.asarray(x, dtype), sharding)
+    if x.sharding.device_set == sharding.device_set:
+        with jax.set_mesh(x.sharding.mesh):
+            x = x.astype(dtype)
         return jax.device_put(x, sharding)
     shards = []
-    for (device, _), (src, local) in zip(targets, sources):
-        # A one-device array may only be sliced under no mesh or a mesh of its device.
-        with jax.set_mesh(jax.sharding.Mesh(np.array([src.device]), ("d",))):
-            piece = src.data[local]
-        shards.append(jax.device_put(piece, device))
+    for device, index in sharding.addressable_devices_indices_map(x.shape).items():
+        want = tuple(i.indices(n)[:2] for i, n in zip(index, x.shape))
+        parts = {}  # overlap with the target shard -> source shards holding it
+        for s in x.addressable_shards:
+            have = tuple(i.indices(n)[:2] for i, n in zip(s.index, x.shape))
+            part = tuple((max(h0, w0), min(h1, w1)) for (h0, h1), (w0, w1) in zip(have, want))
+            if all(a < b for a, b in part):
+                parts.setdefault(part, []).append((s, have))
+        pieces = []
+        for part, holders in parts.items():
+            s, have = holders[device.id % len(holders)]
+            cut = tuple((a - h0, b - h0) for (a, b), (h0, _) in zip(part, have))
+            with jax.set_mesh(jax.sharding.Mesh(np.array([s.device]), ("d",))):
+                piece = _cut(s.data, cut, jnp.dtype(dtype))
+            offset = tuple(a - w0 for (a, _), (w0, _) in zip(part, want))
+            pieces.append((jax.device_put(piece, device), offset))
+        shape = tuple(b - a for a, b in want)
+        if len(pieces) == 1 and pieces[0][0].shape == shape:
+            shards.append(pieces[0][0])
+            continue
+        with jax.set_mesh(jax.sharding.Mesh(np.array([device]), ("d",))):
+            shards.append(
+                _assemble(tuple(p for p, _ in pieces), shape, tuple(o for _, o in pieces))
+            )
     return jax.make_array_from_single_device_arrays(x.shape, sharding, shards)
 
 
-def _within(have: tuple, want: tuple, shape: tuple) -> tuple | None:
-    """``want`` relative to ``have`` (tuples of slices into ``shape``), or None if ``have`` does
-    not contain it. A scalar's empty index is contained."""
-    rel = []
-    for h, w, n in zip(have, want, shape):
-        (h0, h1, _), (w0, w1, _) = h.indices(n), w.indices(n)
-        if not h0 <= w0 <= w1 <= h1:
-            return None
-        rel.append(slice(w0 - h0, w1 - h0))
-    return tuple(rel) or (...,)
+def _cut(x: jax.Array, cut: tuple, dtype) -> jax.Array:
+    """``x[cut]`` (pairs of start, stop) as ``dtype``; ``x`` itself if that changes nothing."""
+    if x.dtype == dtype and all((a, b) == (0, n) for (a, b), n in zip(cut, x.shape)):
+        return x
+    return _cut_jit(x, cut, dtype)
+
+
+@functools.partial(jax.jit, static_argnums=(1, 2))
+def _cut_jit(x, cut, dtype):
+    return x[tuple(slice(a, b) for a, b in cut)].astype(dtype)
+
+
+@functools.partial(jax.jit, static_argnums=(1, 2))
+def _assemble(pieces, shape, offsets):
+    """One array of ``shape`` from ``pieces`` placed at ``offsets``, which tile it."""
+    out = jnp.zeros(shape, pieces[0].dtype)
+    for piece, offset in zip(pieces, offsets):
+        out = jax.lax.dynamic_update_slice(out, piece, offset)
+    return out
 
 
 class Engine:
@@ -298,9 +327,12 @@ class Engine:
         self._command: tuple = ()
         self._thread: threading.Thread | None = None
         # Cumulative counters, read from any thread: extend_s / decode_s (seconds in device
-        # calls), extend_calls, extend_tokens, decode_calls, decode_tokens, decode_row_steps,
-        # decode_masked_rows (rows of turns that had ended before their call was processed),
-        # evict_idle / evict_waiting (evictions by victim kind) and evicted_tokens.
+        # calls), extend_calls, extend_tokens, decode_calls, decode_tokens, decode_row_steps
+        # (bucket rows x steps), decode_rows (turns' rows in the calls), decode_masked_rows (rows
+        # of turns that had ended before their call was processed), evict_idle / evict_waiting
+        # (evictions by victim kind) and evicted_tokens. Decode row-steps split exactly into
+        # tokens, bucket padding (row_steps - steps x rows), masked rows (steps x masked_rows)
+        # and the steps after a turn ends within its last call (the rest).
         self.stats = collections.Counter()
 
     def start(self) -> dict[str, float]:
@@ -383,7 +415,11 @@ class Engine:
         self._submit(("abort", list(sessions)))
 
     def update_weights(self, params: dict, version: int) -> Future:
-        """Swaps in ``params``, an ``nnx.to_pure_dict`` of the model state (trainer layout)."""
+        """Swaps in ``params``, an ``nnx.to_pure_dict`` of the model state (trainer layout) in
+        any sharding, on any devices and in any float dtype, e.g. the trainer's FSDP-sharded
+        float32 params: each piece is cast to the engine's dtype where it lives and copied device
+        to device (``_put``). The engine thread does the copies, so pushes to several engines run
+        at once."""
         future = Future()
         self._submit(("weights", params, version, future))
         return future
@@ -465,11 +501,12 @@ class Engine:
         state = jax.tree.map(lambda x: x, self._abstract)
         nnx.replace_by_pure_dict(state, params)
         leaves, abstract = jax.tree.leaves(state), jax.tree.leaves(self._abstract)
-        spec = lambda x: (x.shape, x.dtype)
-        if list(map(spec, leaves)) != list(map(spec, abstract)):
-            raise ValueError("update_weights needs the initial shapes and dtypes.")
-        # Params may live on other devices (the trainer's); every shard moves device to device.
-        leaves = [_put(x, a.sharding) for x, a in zip(leaves, abstract)]
+        if [x.shape for x in leaves] != [x.shape for x in abstract]:
+            raise ValueError("update_weights needs the initial shapes.")
+        # One leaf at a time, so the source devices hold at most one leaf's pieces in flight.
+        leaves = [
+            jax.block_until_ready(_put(x, a.sharding, a.dtype)) for x, a in zip(leaves, abstract)
+        ]
         # The old weights go before the new ones materialize, once no queued decode call reads
         # them: a push then needs the received params plus one inference state, not two.
         jax.block_until_ready([call.out for call in self._inflight])
@@ -799,6 +836,7 @@ class Engine:
         self._inflight.append(_DecodeCall([(s, s.turn) for s in rows], out, self._version))
         self.stats["decode_calls"] += 1
         self.stats["decode_row_steps"] += K * B
+        self.stats["decode_rows"] += len(rows)
         return True
 
     def _process_decode(self) -> None:
