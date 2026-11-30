@@ -19,9 +19,6 @@ class MixedPrecisionOptimizer(nnx.ModelAndOptimizer):
     """
 
     def __init__(self, model: nnx.Module, tx, *, wrt=nnx.Param):
-        # optax types its state like the params it is initialized with: from bf16 params the
-        # moments would be bf16 until the first update makes them fp32 (a second compile of the
-        # train step; a resume into a freshly built optimizer rounds fp32 moments to bf16).
         fp32_tx = optax.GradientTransformationExtraArgs(
             lambda params: tx.init(jax.tree.map(lambda p: p.astype(jnp.float32), params)),
             tx.update,
