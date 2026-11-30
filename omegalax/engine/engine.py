@@ -416,11 +416,13 @@ class Engine:
                 self._to_inference.append(executables[sig][0])
                 self._write.append(executables[sig][1])
         # Score runs the trainer forward, which needs the trainer's channel order back.
-        self._reordered = [i for i, (_, _, order) in enumerate(layout) if order is not None]
+        # The closure must not capture self: the cycle would keep a dropped Engine, and the state it
+        # holds, alive until the cyclic GC runs (fit_num_pages' throwaway Engines then pinned a
+        # second copy of the state through warmup and OOMed a fitted pool).
+        reordered = self._reordered = [i for i, (_, _, order) in enumerate(layout) if order is not None]
         self._to_trainer_order = jax.jit(
             lambda leaves: [
-                _reorder(x, layout[i][1], np.argsort(layout[i][2]))
-                for i, x in zip(self._reordered, leaves)
+                _reorder(x, layout[i][1], np.argsort(layout[i][2])) for i, x in zip(reordered, leaves)
             ]
         )
         self._state = jax.tree.leaves(state)
