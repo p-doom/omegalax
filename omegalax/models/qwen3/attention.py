@@ -2,6 +2,7 @@ import jax
 from flax import nnx
 from jax.sharding import PartitionSpec as P
 
+from omegalax.models.linear import Linear
 from omegalax.attention import segment_causal_attention
 
 from omegalax.models.kv_cache import LayerCache
@@ -19,7 +20,7 @@ class Attention(nnx.Module):
         init_fn = nnx.initializers.lecun_normal()
         qkv_init = wp(init_fn, ("embed", "heads"))
         o_init = wp(init_fn, ("heads", "embed"))
-        self.q_proj = nnx.Linear(
+        self.q_proj = Linear(
             cfg.emb_dim,
             cfg.num_heads * cfg.head_dim,
             use_bias=False,
@@ -27,7 +28,7 @@ class Attention(nnx.Module):
             dtype=cfg.dtype,
             kernel_init=qkv_init,
         )
-        self.k_proj = nnx.Linear(
+        self.k_proj = Linear(
             cfg.emb_dim,
             cfg.num_kv_heads * cfg.head_dim,
             use_bias=False,
@@ -35,7 +36,7 @@ class Attention(nnx.Module):
             dtype=cfg.dtype,
             kernel_init=qkv_init,
         )
-        self.v_proj = nnx.Linear(
+        self.v_proj = Linear(
             cfg.emb_dim,
             cfg.num_kv_heads * cfg.head_dim,
             use_bias=False,
@@ -43,7 +44,7 @@ class Attention(nnx.Module):
             dtype=cfg.dtype,
             kernel_init=qkv_init,
         )
-        self.o_proj = nnx.Linear(
+        self.o_proj = Linear(
             cfg.num_heads * cfg.head_dim,
             cfg.emb_dim,
             use_bias=False,

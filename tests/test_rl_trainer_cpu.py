@@ -23,7 +23,8 @@ from pathlib import Path
 from omegalax.models.sharding_runtime import set_attn_backend
 from omegalax.rl import checkpoint
 from omegalax.rl.rollout import Sample
-from omegalax.rl.trainer import TrainConfig, Trainer, _linear_dot
+from omegalax.models.linear import _linear_dot
+from omegalax.rl.trainer import TrainConfig, Trainer
 from omegalax.rl.weights import WeightSync, sub_mesh
 from omegalax.text import api as text_api
 

@@ -26,6 +26,7 @@ import jax.numpy as jnp
 from flax import nnx
 from jax.sharding import PartitionSpec, reshard
 
+from omegalax.models.linear import Linear
 from omegalax.models.sharding_runtime import per_shard
 
 from .cache import LinearCache, LinearDecode
@@ -115,16 +116,16 @@ class GatedDeltaNet(nnx.Module):
         init = nnx.initializers.lecun_normal()
 
         in_proj_init = wp(init, ("embed", "mlp"))
-        self.in_proj_qkv = nnx.Linear(
+        self.in_proj_qkv = Linear(
             D, conv_dim, use_bias=False, rngs=rngs, dtype=cfg.dtype, kernel_init=in_proj_init
         )
-        self.in_proj_z = nnx.Linear(
+        self.in_proj_z = Linear(
             D, self.value_dim, use_bias=False, rngs=rngs, dtype=cfg.dtype, kernel_init=in_proj_init
         )
-        self.in_proj_b = nnx.Linear(
+        self.in_proj_b = Linear(
             D, self.num_v_heads, use_bias=False, rngs=rngs, dtype=cfg.dtype, kernel_init=in_proj_init
         )
-        self.in_proj_a = nnx.Linear(
+        self.in_proj_a = Linear(
             D, self.num_v_heads, use_bias=False, rngs=rngs, dtype=cfg.dtype, kernel_init=in_proj_init
         )
 
@@ -157,7 +158,7 @@ class GatedDeltaNet(nnx.Module):
         self.norm = RMSNormGated(
             self.head_v_dim, cfg.rms_norm_eps, rngs=rngs, sharding=(None,)
         )
-        self.out_proj = nnx.Linear(
+        self.out_proj = Linear(
             self.value_dim,
             D,
             use_bias=False,

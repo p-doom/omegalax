@@ -12,6 +12,7 @@ import jax.numpy as jnp
 from flax import nnx
 from jax.sharding import PartitionSpec
 
+from omegalax.models.linear import Linear
 from omegalax.attention import segment_causal_attention
 from omegalax.models.kv_cache import LayerCache
 from .config import Qwen3_5TextConfig
@@ -32,7 +33,7 @@ class Attention(nnx.Module):
         init_fn = nnx.initializers.lecun_normal()
         qkv_init = wp(init_fn, ("embed", "heads"))
         o_init = wp(init_fn, ("heads", "embed"))
-        self.q_proj = nnx.Linear(
+        self.q_proj = Linear(
             cfg.hidden_size,
             nh * hd * 2,
             use_bias=cfg.attention_bias,
@@ -40,7 +41,7 @@ class Attention(nnx.Module):
             dtype=cfg.dtype,
             kernel_init=qkv_init,
         )
-        self.k_proj = nnx.Linear(
+        self.k_proj = Linear(
             cfg.hidden_size,
             nkv * hd,
             use_bias=cfg.attention_bias,
@@ -48,7 +49,7 @@ class Attention(nnx.Module):
             dtype=cfg.dtype,
             kernel_init=qkv_init,
         )
-        self.v_proj = nnx.Linear(
+        self.v_proj = Linear(
             cfg.hidden_size,
             nkv * hd,
             use_bias=cfg.attention_bias,
@@ -56,7 +57,7 @@ class Attention(nnx.Module):
             dtype=cfg.dtype,
             kernel_init=qkv_init,
         )
-        self.o_proj = nnx.Linear(
+        self.o_proj = Linear(
             nh * hd,
             cfg.hidden_size,
             use_bias=cfg.attention_bias,

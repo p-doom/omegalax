@@ -7,6 +7,7 @@ import jax.numpy as jnp
 from flax import nnx
 from jax.sharding import PartitionSpec, reshard
 
+from omegalax.models.linear import Linear
 from omegalax.attention import segment_ids_to_kstart
 from omegalax.models.shard_config import ShardConfig
 from .attention import Attention
@@ -37,14 +38,14 @@ class MLP(nnx.Module):
         self.shd_cfg = shd_cfg
         init_fn = nnx.initializers.lecun_normal()
         col_parallel = partial(
-            nnx.Linear,
+            Linear,
             use_bias=False,
             rngs=rngs,
             dtype=dtype,
             kernel_init=wp(init_fn, ("embed", "mlp")),
         )
         row_parallel = partial(
-            nnx.Linear,
+            Linear,
             use_bias=False,
             rngs=rngs,
             dtype=dtype,
@@ -85,7 +86,7 @@ class MoEFeedForward(nnx.Module):
             init(rngs.params(), (E, F_moe, D)),
             sharding=(None, "mlp", "embed"),
         )
-        self.router = nnx.Linear(
+        self.router = Linear(
             D,
             E,
             use_bias=False,
@@ -101,7 +102,7 @@ class MoEFeedForward(nnx.Module):
             dtype=cfg.dtype,
             rngs=rngs,
         )
-        self.shared_expert_gate = nnx.Linear(
+        self.shared_expert_gate = Linear(
             D,
             1,
             use_bias=False,

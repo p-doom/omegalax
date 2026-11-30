@@ -5,6 +5,8 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 from flax import nnx
+
+from omegalax.models.linear import Linear
 from jax.sharding import PartitionSpec as P, reshard
 from .attention import Attention
 from .config import Qwen3Config
@@ -18,14 +20,14 @@ class MLP(nnx.Module):
         self.shd_cfg = cfg.shd_cfg
         init_fn = nnx.initializers.lecun_normal()
         col_parallel = partial(
-            nnx.Linear,
+            Linear,
             use_bias=False,
             rngs=rngs,
             dtype=cfg.dtype,
             kernel_init=wp(init_fn, ("embed", "mlp")),
         )
         row_parallel = partial(
-            nnx.Linear,
+            Linear,
             use_bias=False,
             rngs=rngs,
             dtype=cfg.dtype,
@@ -64,7 +66,7 @@ class MoEFeedForward(nnx.Module):
             init(rngs.params(), (E, F, D)),
             sharding=(None, "mlp", "embed"),
         )
-        self.router = nnx.Linear(
+        self.router = Linear(
             D,
             E,
             use_bias=False,
