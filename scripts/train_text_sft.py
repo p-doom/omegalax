@@ -94,8 +94,7 @@ flags.DEFINE_integer("grain_workers", 8, "Grain multiprocessing workers.")
 flags.DEFINE_integer("grain_worker_buffer_size", 4, "Grain worker buffer size.")
 
 _ATTN_BACKENDS = [
-    "mosaic_tpu",
-    "mosaic_gpu",
+    "mosaic",
     "cudnn",
     "xla",
     "triton",
