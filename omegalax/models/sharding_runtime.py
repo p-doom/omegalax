@@ -41,7 +41,7 @@ def _finalize_q_shardings(model: nnx.Module, mesh: Mesh) -> None:
 
 def set_attn_backend(
     model: nnx.Module,
-    text_backend: str = "mosaic_gpu",
+    text_backend: str = "mosaic",
 ) -> None:
     """Set ``_attn_backend`` on every text attention sub-module."""
 

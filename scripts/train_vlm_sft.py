@@ -167,8 +167,7 @@ flags.DEFINE_integer(
 )
 
 _ATTN_BACKENDS = [
-    "mosaic_tpu",
-    "mosaic_gpu",
+    "mosaic",
     "cudnn",
     "xla",
     "triton",

@@ -356,7 +356,7 @@ class TextAttention(nnx.Module):
         self.num_kv_heads = cfg.num_kv_heads
         object.__setattr__(self, "_q_sharding", None)
         object.__setattr__(self, "_q_sharding_spec", P(*cfg.shd_cfg.act_btnh))
-        object.__setattr__(self, "_attn_backend", "mosaic_gpu")
+        object.__setattr__(self, "_attn_backend", "mosaic")
         object.__setattr__(self, "_attn_kind", "text")
 
     def __call__(self, hidden_BTD: jax.Array, sin_BTK: jax.Array, cos_BTK: jax.Array) -> jax.Array:

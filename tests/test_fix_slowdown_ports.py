@@ -5,7 +5,7 @@ Covers four layered checks:
   A. cuDNN packed vision attention vs. pure-JAX block-diagonal reference,
      using unequal-segment cu_seqlens.
   B. qwen3 text-attn backend selector: forward outputs are equivalent under
-     mosaic_gpu and cudnn.
+     mosaic and cudnn.
   C. qwen3_5 padding-no-op: VLM forward with unpadded vs collator-padded
      vision arrays must match at non-padded token positions.
   D. JIT stability: under the same padded budget, two forwards with
@@ -127,7 +127,7 @@ def _qwen3_test_cfg() -> Qwen3Config:
 
 
 class Qwen3TextAttnBackendSwapTest(absltest.TestCase):
-    def test_mosaic_gpu_and_cudnn_outputs_match(self):
+    def test_mosaic_and_cudnn_outputs_match(self):
         cfg = _qwen3_test_cfg()
         with mesh_rules_for(tp_size=1, fsdp_size=1, dp_size=1):
             model = Qwen3(cfg=cfg, rngs=nnx.Rngs(params=0))
@@ -136,7 +136,7 @@ class Qwen3TextAttnBackendSwapTest(absltest.TestCase):
         token_ids = jnp.asarray(rng.randint(1, cfg.vocab_size, size=(1, 32), dtype=np.int32))
         segment_ids = jnp.ones_like(token_ids)
 
-        # Default backend ("mosaic_gpu") set by attention.__init__.
+        # Default backend ("mosaic") set by attention.__init__.
         h_default, _ = model(token_ids, segment_ids, None, jnp.array(0, dtype=jnp.int32))
         out_default = np.asarray(h_default, dtype=np.float32)
 
@@ -257,7 +257,7 @@ class Qwen3_5PaddingNoOpTest(absltest.TestCase):
         cfg = _qwen3_5_vlm_test_cfg()
         with mesh_rules_for(tp_size=1, fsdp_size=1, dp_size=1):
             model = Qwen3_5ForConditionalGeneration(cfg=cfg, rngs=nnx.Rngs(params=0))
-        # Use cudnn for text-attn so the test isn't constrained by mosaic_gpu's
+        # Use cudnn for text-attn so the test isn't constrained by mosaic's
         # seq-len tiling (the fusion+padding logic is what we want to validate).
         set_attn_backend(model, text_backend="cudnn")
 

@@ -369,7 +369,7 @@ def run_sft(
     val_data_iter: checkpoint_utils.GrainIterator | None = None,
     val_every: int | None = None,
     val_steps: int = 10,
-    text_attn_backend: str = "mosaic_gpu",
+    text_attn_backend: str = "mosaic",
     gc_period: int = 0,
     log_memory: bool = False,
     tokamax_cache_dir: str | Path | None = None,
