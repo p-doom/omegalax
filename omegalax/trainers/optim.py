@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from flax import nnx
 import jax
 import jax.numpy as jnp
+import optax
+from flax import nnx
 
 
 class MixedPrecisionOptimizer(nnx.ModelAndOptimizer):
@@ -16,6 +17,13 @@ class MixedPrecisionOptimizer(nnx.ModelAndOptimizer):
       cast back to the original param dtype (e.g. bf16).
     * Weight-decay is applied to fp32 params.
     """
+
+    def __init__(self, model: nnx.Module, tx, *, wrt=nnx.Param):
+        fp32_tx = optax.GradientTransformationExtraArgs(
+            lambda params: tx.init(jax.tree.map(lambda p: p.astype(jnp.float32), params)),
+            tx.update,
+        )
+        super().__init__(model, fp32_tx, wrt=wrt)
 
     def update(self, grads, **kwargs):  # type: ignore[override]
         """Compute and apply one optimizer step with fp32 accumulation."""

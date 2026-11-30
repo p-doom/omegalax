@@ -102,14 +102,14 @@ def init_model(
     mesh = ensure_mesh(tp_size=tp_size, fsdp_size=fsdp_size, dp_size=dp_size)
     cfg = align_config_to_mesh(cfg, mesh)
 
-    axis_rules = axis_rules_for_mesh(mesh)
-    if isinstance(cfg, qwen3_registry.Qwen3Config):
-        model = init_model_sharded(Qwen3, cfg, rng, mesh, axis_rules)
-        return model, cfg
-    if isinstance(cfg, Qwen3_5TextConfig):
-        model = init_model_sharded(Qwen3_5ForCausalLM, cfg, rng, mesh, axis_rules)
-        return model, cfg
+    return init_model_sharded(model_class(cfg), cfg, rng, mesh, axis_rules_for_mesh(mesh)), cfg
 
+
+def model_class(cfg: TextConfig) -> type[nnx.Module]:
+    if isinstance(cfg, qwen3_registry.Qwen3Config):
+        return Qwen3
+    if isinstance(cfg, Qwen3_5TextConfig):
+        return Qwen3_5ForCausalLM
     raise ValueError(f"Unsupported text config type: {type(cfg)}")
 
 

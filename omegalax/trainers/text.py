@@ -98,16 +98,6 @@ def _train_state(optimizer: MixedPrecisionOptimizer, rng: jax.Array) -> dict[str
     return {"optimizer": nnx.state(optimizer), "rng": rng}
 
 
-def _abstract_train_state(optimizer: MixedPrecisionOptimizer, rng: jax.Array) -> dict[str, object]:
-    return {
-        "optimizer": jax.tree.map(
-            lambda value: jax.ShapeDtypeStruct(value.shape, value.dtype, sharding=value.sharding),
-            nnx.state(optimizer),
-        ),
-        "rng": jax.ShapeDtypeStruct(rng.shape, rng.dtype, sharding=rng.sharding),
-    }
-
-
 def _make_checkpoint_manager(save_dir: Path, save_interval: int | None) -> ocp.CheckpointManager:
     """Orbax requires an absolute checkpoint path."""
     save_dir = Path(save_dir).expanduser().resolve()
@@ -137,29 +127,6 @@ def _save_sft_checkpoint(
     train_state = _train_state(optimizer, rng)
     save_args = checkpoint_utils.make_grain_save_args(train_state, input_iter)
     checkpoint_manager.save(step, args=save_args)
-
-
-def _restore_sft_checkpoint(
-    checkpoint_manager: ocp.CheckpointManager,
-    optimizer: MixedPrecisionOptimizer,
-    rng: jax.Array,
-    input_iter: checkpoint_utils.GrainIterator,
-) -> tuple[MixedPrecisionOptimizer, int, jax.Array, checkpoint_utils.GrainIterator]:
-    latest_step = checkpoint_manager.latest_step()
-    if latest_step is None:
-        raise ValueError("No checkpoint found to restore.")
-
-    abstract_state = _abstract_train_state(optimizer, rng)
-    restore_args = checkpoint_utils.make_grain_restore_args(abstract_state, input_iter)
-    restored = checkpoint_manager.restore(latest_step, args=restore_args)
-    train_state = restored["train_state"]
-    nnx.update(optimizer, train_state["optimizer"])
-    return (
-        optimizer,
-        int(latest_step),
-        train_state["rng"],
-        checkpoint_utils.restored_input_iter(restored),
-    )
 
 
 def make_sft_train_step(cfg, pad_id: int = 0):
@@ -316,17 +283,32 @@ def run_sft(
 
     is_primary_process = jax.process_index() == 0
 
-    model, model_cfg = init_model(
-        model_cfg, init_rng, tp_size=tp_size, fsdp_size=fsdp_size, dp_size=dp_size
-    )
-    startup_log("initialized model")
-    from omegalax.models.sharding_runtime import set_attn_backend
+    start_step = 0
+    if will_resume:
+        with mesh_rules(mesh):
+            abstract_optimizer = nnx.eval_shape(
+                lambda: build_optimizer(
+                    text_api.model_class(model_cfg)(model_cfg, rngs=nnx.Rngs(0)), train_cfg
+                )
+            )
+        optimizer, start_step, rng, data_iter = checkpoint_utils.restore_train_state(
+            checkpoint_manager, abstract_optimizer, mesh, rng, data_iter
+        )
+        rng = jax.device_put(rng, replicated_rng_sharding)
+        startup_log(f"restored checkpoint at step {start_step}")
+    else:
+        model, model_cfg = init_model(
+            model_cfg, init_rng, tp_size=tp_size, fsdp_size=fsdp_size, dp_size=dp_size
+        )
+        startup_log("initialized model")
+        with mesh_rules(mesh):
+            optimizer = build_optimizer(model, train_cfg)
+    from omegalax.models.sharding_runtime import check_text_attn_row_length, set_attn_backend
 
     if text_attn_backend is not None:
-        set_attn_backend(model, text_backend=text_attn_backend)
+        set_attn_backend(optimizer.model, text_backend=text_attn_backend)
+    check_text_attn_row_length(optimizer.model, train_cfg.seq_len)
     startup_log(f"set attn backend: text={text_attn_backend}")
-    with mesh_rules(mesh):
-        optimizer = build_optimizer(model, train_cfg)
 
     # Init cpu learning rate scheduler function for logging
     lr_schedule_fn = build_lr_schedule(
@@ -355,14 +337,6 @@ def run_sft(
         _write_checkpoint_config(save_path, model_cfg)
     if checkpoint_manager is not None:
         startup_log(f"checkpoint manager ready at {save_path!r}")
-
-    start_step = 0
-    if will_resume:
-        optimizer, start_step, rng, data_iter = _restore_sft_checkpoint(
-            checkpoint_manager, optimizer, rng, data_iter
-        )
-        rng = jax.device_put(rng, replicated_rng_sharding)
-        startup_log(f"restored checkpoint at step {start_step}")
 
     last_metrics: dict[str, float] = {}
     prev_metrics: tuple[int, dict[str, jax.Array], datetime.timedelta, float] | None = None
@@ -427,11 +401,7 @@ def run_sft(
             accum_time += micro_delta
 
         with jax.default_device("cpu"):
-            current_lr = (
-                float(lr_schedule_fn(step_idx))
-                if callable(lr_schedule_fn)
-                else float(lr_schedule_fn)
-            )
+            current_lr = float(lr_schedule_fn(step_idx))
         window_metrics = {
             "loss": accum_loss / accum_steps,
             "grad_norm": accum_grad_norm / accum_steps,
