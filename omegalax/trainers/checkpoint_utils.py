@@ -62,7 +62,7 @@ def make_grain_restore_args(
     abstract_train_state: Any, input_iter: GrainIterator
 ) -> ocp.args.Composite:
     items: dict[str, Any] = {
-        # Without restore_args orbax ignores the abstract shardings and restores the saved ones.
+        # restore_args makes orbax restore into the abstract shardings, not the saved ones.
         "train_state": ocp.args.PyTreeRestore(
             abstract_train_state,
             restore_args=ocp.checkpoint_utils.construct_restore_args(abstract_train_state),
