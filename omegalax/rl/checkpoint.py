@@ -1,4 +1,5 @@
-"""Resumable RL state: the trainer's float32 master and optimizer state, and the loop's position."""
+"""Resumable RL state (the trainer's float32 params and optimizer state, and the loop's position) and policy
+snapshots in inference dtypes."""
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ from pathlib import Path
 
 import jax
 import orbax.checkpoint as ocp
+from flax import nnx
 
 from omegalax.rl.trainer import Trainer
 from omegalax.trainers import checkpoint_utils
@@ -45,3 +47,20 @@ def restore(mngr: ocp.CheckpointManager, trainer: Trainer) -> dict:
     ))
     trainer.restore(restored["train_state"]["master"], restored["train_state"]["opt_state"], step)
     return restored["loop"]
+
+
+def snapshot_manager(directory: Path) -> ocp.CheckpointManager:
+    """Policy snapshots, one step directory each, all kept."""
+    options = ocp.CheckpointManagerOptions(step_format_fixed_length=6)
+    return ocp.CheckpointManager(
+        Path(directory).resolve(), options=options, item_handlers=ocp.StandardCheckpointHandler()
+    )
+
+
+def load_snapshot(mngr: ocp.CheckpointManager, step: int, sharding: jax.sharding.Sharding) -> dict:
+    """Snapshot ``step`` placed on ``sharding``, in its saved dtypes, keyed like ``nnx.to_pure_dict``."""
+    abstract = jax.tree.map(
+        lambda m: jax.ShapeDtypeStruct(m.shape, m.dtype, sharding=sharding), mngr.item_metadata(step)
+    )
+    # Orbax stores dict keys as strings; layer indices go back to ints.
+    return nnx.restore_int_paths(mngr.restore(step, args=ocp.args.StandardRestore(abstract)))

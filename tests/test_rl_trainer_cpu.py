@@ -15,6 +15,7 @@ os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
 import jax
 import jax.numpy as jnp
 import numpy as np
+import orbax.checkpoint as ocp
 from absl.testing import absltest
 from flax import nnx
 from jax.sharding import NamedSharding, PartitionSpec as P
@@ -229,6 +230,27 @@ class CheckpointTest(absltest.TestCase):
         samples[3] = dataclasses.replace(samples[3], logprobs=[float("nan")] * len(samples[3].tokens))
         with self.assertRaisesRegex(FloatingPointError, "Non-finite gradient norm"):
             self._trainer().step(samples, advantages)
+
+
+class SnapshotTest(absltest.TestCase):
+    def test_snapshot_round_trips_inference_dtypes_onto_a_sharding(self):
+        rng = np.random.default_rng(0)
+        saved = {
+            "w": np.asarray(rng.normal(size=(8, 4)), jnp.bfloat16),
+            "layers": {i: {"norm": rng.normal(size=4).astype(np.float32)} for i in (0, 2, 10)},
+        }
+        sharding = NamedSharding(sub_mesh(jax.devices()[1:2], 1, 1, 1), P())
+        with tempfile.TemporaryDirectory() as d:
+            mngr = checkpoint.snapshot_manager(Path(d))
+            mngr.save(3, args=ocp.args.StandardSave(saved))
+            mngr.wait_until_finished()
+            got = checkpoint.load_snapshot(mngr, 3, sharding)
+            mngr.close()
+        self.assertEqual(jax.tree.structure(got), jax.tree.structure(saved))
+        for x, y in zip(jax.tree.leaves(saved), jax.tree.leaves(got)):
+            self.assertEqual(y.dtype, x.dtype)
+            self.assertEqual(y.sharding, sharding)
+            np.testing.assert_array_equal(np.asarray(y), x)
 
 
 class WeightSyncTest(absltest.TestCase):

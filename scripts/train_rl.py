@@ -20,8 +20,8 @@ from pathlib import Path
 from absl import app, flags
 import jax
 from flax import nnx
-import jax.numpy as jnp
 import numpy as np
+import orbax.checkpoint as ocp
 from transformers import AutoTokenizer
 
 from omegalax.engine import Engine, EngineConfig, fit_num_pages
@@ -76,7 +76,7 @@ flags.DEFINE_integer("eval_every", 10, "Steps between evaluations (also one befo
 flags.DEFINE_integer("eval_samples", 1, "Samples per evaluation task.")
 flags.DEFINE_integer("eval_concurrency", 64, "Evaluation samples in flight.")
 flags.DEFINE_integer("dump_every", 50, "Steps between dumps of the trained samples (samples/step_*.jsonl).")
-flags.DEFINE_integer("save_every", 0, "Steps between policy snapshots in inference dtypes (checkpoints/step_*.npz; 0: never).")
+flags.DEFINE_integer("save_every", 0, "Steps between policy snapshots in inference dtypes (orbax, checkpoints/<step>; 0: never).")
 flags.DEFINE_integer("ckpt_every", 0, "Steps between resumable checkpoints (state/: master, optimizer, loop; 0: never).")
 flags.DEFINE_bool("resume", False, "Continue from the latest checkpoint in out_dir/state (it must exist).")
 
@@ -188,16 +188,10 @@ def main(argv):
             for s in samples:
                 f.write(json.dumps(dataclasses.asdict(s)) + "\n")
 
-    (out / "checkpoints").mkdir(exist_ok=True)
-    writer = ThreadPoolExecutor(1)
+    snapshots = checkpoint.snapshot_manager(out / "checkpoints")
 
     def save(step, params):
-        # bfloat16 has no numpy dtype: stored as its uint16 bits under a "|bfloat16" key.
-        arrays = {}
-        for path, x in jax.tree_util.tree_flatten_with_path(jax.device_get(params))[0]:
-            key = jax.tree_util.keystr(path)
-            arrays[key + "|bfloat16" if x.dtype == jnp.bfloat16 else key] = x.view(np.uint16) if x.dtype == jnp.bfloat16 else x
-        writer.submit(np.savez, out / "checkpoints" / f"step_{step:06d}.npz", **arrays)
+        snapshots.save(step, args=ocp.args.StandardSave(params))
 
     def log(m):
         if "step" in m:
@@ -235,7 +229,8 @@ def main(argv):
     finally:
         ckpt.wait_until_finished()
         ckpt.close()
-        writer.shutdown()
+        snapshots.wait_until_finished()
+        snapshots.close()
         for e in engines:
             e.stop()
         env.close()
