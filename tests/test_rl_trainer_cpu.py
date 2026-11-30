@@ -40,14 +40,14 @@ class _Compiles(logging.Handler):
 
 
 class FsdpTrainerTest(absltest.TestCase):
-    def _run(self, host_optimizer: bool):
+    def test_steps_without_recompiling(self):
         with jax.set_mesh(sub_mesh(jax.devices()[:2], 1, 2, 1)):
             model, cfg = text_api.init_model("qwen3.5-smoke-dense", jax.random.key(0), tp_size=1, fsdp_size=2, dp_size=1)
         set_attn_backend(model, "xla")
         trainer = Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
             eps_low=0.2, eps_high=0.28, tokens_per_microbatch=256, row_tokens=128,
-            logit_tile_tokens=64, pad_id=0, host_optimizer=host_optimizer, temperature=1.0,
+            logit_tile_tokens=64, pad_id=0, temperature=1.0,
         ))
         rng = np.random.default_rng(0)
         samples = [
@@ -68,18 +68,8 @@ class FsdpTrainerTest(absltest.TestCase):
         finally:
             jax.config.update("jax_log_compiles", False)
             logging.getLogger("jax").removeHandler(counter)
-        return norms, compiles, jax.device_get(trainer.params)
-
-    def test_both_placements_step_identically_without_recompiling(self):
-        device_norms, device_compiles, device_params = self._run(host_optimizer=False)
-        host_norms, host_compiles, host_params = self._run(host_optimizer=True)
-        self.assertEqual(device_compiles, [[], [], []])
-        # The host placement reshards its updated master onto the trainer mesh once.
-        self.assertTrue(all("_multi_slice" in c for c in host_compiles[0]), host_compiles[0])
-        self.assertEqual(host_compiles[1:], [[], []])
-        np.testing.assert_allclose(device_norms, host_norms, rtol=1e-5)
-        for a, b in zip(jax.tree.leaves(device_params), jax.tree.leaves(host_params)):
-            np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-6)
+        self.assertEqual(compiles, [[], [], []])
+        self.assertTrue(all(np.isfinite(norms)), norms)
 
 
 class LinearDotTest(absltest.TestCase):
@@ -120,7 +110,7 @@ class GradientSumTest(absltest.TestCase):
         trainer = Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
             eps_low=0.2, eps_high=0.28, tokens_per_microbatch=64 * 32, row_tokens=64,
-            logit_tile_tokens=64, pad_id=0, host_optimizer=False, temperature=1.0,
+            logit_tile_tokens=64, pad_id=0, temperature=1.0,
         ))
         rng = np.random.default_rng(0)
         a, b = (rng.integers(1, 1000, 64).tolist() for _ in range(2))
@@ -131,7 +121,7 @@ class GradientSumTest(absltest.TestCase):
             mbs = trainer.microbatches(samples, [1.0] * len(samples))
             self.assertEqual(len(mbs), 1)
             with jax.set_mesh(trainer.mesh):
-                acc, _ = trainer._accumulate(trainer.params, trainer._zeros(trainer.params), trainer._put(mbs[0]), np.float32(1.0))
+                acc, _ = trainer._accumulate(trainer.params, trainer._zeros(trainer.params), jax.device_put(mbs[0], trainer._batch_sharding), np.float32(1.0))
             return [np.asarray(g, np.float64) for g in jax.tree.leaves(acc)]
 
         # Rows 0-15 (device 0) hold A, rows 16-31 (device 1) hold 4 A and 12 B.
@@ -151,7 +141,7 @@ class PackingTest(absltest.TestCase):
         trainer = Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
             eps_low=0.2, eps_high=0.28, tokens_per_microbatch=512, row_tokens=512,
-            logit_tile_tokens=128, pad_id=0, host_optimizer=False, temperature=1.0,
+            logit_tile_tokens=128, pad_id=0, temperature=1.0,
         ))
         rng = np.random.default_rng(0)
         # 64 and 128 fill their chunks, so the next segment in the row starts right after a real token.
@@ -167,7 +157,7 @@ class PackingTest(absltest.TestCase):
             with jax.set_mesh(trainer.mesh):
                 acc = trainer._zeros(trainer.params)
                 for mb in mbs:
-                    acc, _ = trainer._accumulate(trainer.params, acc, trainer._put(mb), np.float32(1 / 1000))
+                    acc, _ = trainer._accumulate(trainer.params, acc, jax.device_put(mb, trainer._batch_sharding), np.float32(1 / 1000))
             return [np.asarray(g) for g in jax.tree.leaves(acc)]
 
         def max_rel_err(a, b):
@@ -203,7 +193,7 @@ class CheckpointTest(absltest.TestCase):
         return Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
             eps_low=0.2, eps_high=0.28, tokens_per_microbatch=256, row_tokens=128,
-            logit_tile_tokens=64, pad_id=0, host_optimizer=False, temperature=1.0,
+            logit_tile_tokens=64, pad_id=0, temperature=1.0,
         ))
 
     def _batch(self, seed):
@@ -217,7 +207,7 @@ class CheckpointTest(absltest.TestCase):
     def test_restored_trainer_continues_bitwise(self):
         a = self._trainer()
         a.step(*self._batch(0))
-        saved = jax.device_get((a.master, a.opt_state))
+        saved = jax.device_get((a.params, a.opt_state))
         with tempfile.TemporaryDirectory() as d:
             mngr = checkpoint.manager(Path(d))
             checkpoint.save(mngr, a, {"next_gid": 7})
@@ -228,7 +218,7 @@ class CheckpointTest(absltest.TestCase):
             self.assertEqual(checkpoint.restore(mngr, b), {"next_gid": 7})
             mngr.close()
         self.assertEqual(b.version, 1)
-        for x, y in zip(jax.tree.leaves(saved), jax.tree.leaves(jax.device_get((b.master, b.opt_state)))):
+        for x, y in zip(jax.tree.leaves(saved), jax.tree.leaves(jax.device_get((b.params, b.opt_state)))):
             np.testing.assert_array_equal(x, y)
         b.step(*self._batch(1))
         for x, y in zip(jax.tree.leaves(jax.device_get(a.params)), jax.tree.leaves(jax.device_get(b.params))):

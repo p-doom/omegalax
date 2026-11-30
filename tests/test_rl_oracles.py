@@ -82,7 +82,7 @@ class RLOracleTest(absltest.TestCase):
             TrainConfig(
                 lr=cls.LR, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8,
                 max_grad_norm=1.0, eps_low=0.2, eps_high=0.28, tokens_per_microbatch=2560 * cls.TRAINER,
-                row_tokens=2560, logit_tile_tokens=4096, pad_id=cls.pad, host_optimizer=False, temperature=1.0,
+                row_tokens=2560, logit_tile_tokens=4096, pad_id=cls.pad, temperature=1.0,
             ),
         )
         cls.sync = WeightSync(cls.trainer.graphdef, cls.trainer.params)
@@ -179,37 +179,6 @@ class RLOracleTest(absltest.TestCase):
         self.assertGreater(old_errs.mean(), 3 * LOGP_MEAN)
         self.sync.push(self.trainer.params, self.trainer.version)
 
-    def test_3_host_optimizer_matches_device_optimizer(self):
-        path = snapshot_download(self.MODEL_ID)
-        rng = np.random.default_rng(3)
-        samples = []
-        for L in (300, 700, 500, 900):
-            toks = rng.integers(10, 50000, L).tolist()
-            samples.append(Sample(0, toks, 50, [0] * 50 + [1] * (L - 50), list(rng.normal(-2, 0.5, L)), [0] * L))
-        adv = [1.0, -1.0, 0.5, -0.5]
-        states = []
-        for host in (False, True):
-            with jax.set_mesh(sub_mesh(jax.devices()[: self.TRAINER], 1, self.TRAINER, 1)):
-                model, cfg = text_api.load_pretrained(path)
-            trainer = Trainer(model, cfg, dataclasses.replace(self.trainer.cfg, host_optimizer=host))
-            del model
-            trainer.warmup()
-            m = trainer.step(samples, adv)
-            print(f"host_optimizer={host}: step {m['train/seconds']:.2f} s, grad norm {m['train/grad_norm']:.6f}")
-            states.append(jax.device_get((trainer.params, trainer.opt_state)))
-            del trainer
-        # One step from identical params: params and Adam moments differ only by CPU vs GPU rounding.
-        lr = self.trainer.cfg.lr
-        diff = max(float(np.max(np.abs(a - b))) for a, b in zip(jax.tree.leaves(states[0][0]), jax.tree.leaves(states[1][0])))
-        print(f"device vs host optimizer after one step: max |dp| {diff:.2e} ({diff / lr:.1e} lr)")
-        for a, b in zip(jax.tree.leaves(states[0][0]), jax.tree.leaves(states[1][0])):
-            np.testing.assert_allclose(a, b, rtol=5e-7, atol=1e-3 * lr)
-        # The two runs' gradients agree only up to the GPU's unordered scatter-add into the (tied)
-        # embedding, and the GPU flushes float32 subnormals that the CPU keeps: a moment may differ by
-        # 1e-6 of its leaf's largest entry.
-        for a, b in zip(jax.tree.leaves(states[0][1]), jax.tree.leaves(states[1][1])):
-            np.testing.assert_allclose(a, b, rtol=5e-7, atol=1e-6 * float(np.abs(b).max()))
-
     def test_5_packed_rows_match_one_sample_per_row(self):
         """The GPU path of packing (Triton attention with k_start, Pallas DeltaNet restarts, bf16): packed
         rows give one-sample-per-row logprobs bitwise and gradients to float32 summation order."""
@@ -227,7 +196,7 @@ class RLOracleTest(absltest.TestCase):
             with jax.set_mesh(self.trainer.mesh):
                 acc = self.trainer._zeros(self.trainer.params)
                 for mb in mbs:
-                    acc, _ = self.trainer._accumulate(self.trainer.params, acc, self.trainer._put(mb), np.float32(1e-4))
+                    acc, _ = self.trainer._accumulate(self.trainer.params, acc, jax.device_put(mb, self.trainer._batch_sharding), np.float32(1e-4))
             return [np.asarray(g, np.float32) for g in jax.tree.leaves(acc)]
 
         def max_rel_err(a, b):
@@ -259,9 +228,6 @@ class RLOracleTest(absltest.TestCase):
 
 class RLOracle9BTP1Test(RLOracleTest):
     MODEL_ID, TRAINER, ENGINE_TP = "Qwen/Qwen3.5-9B", 4, 1
-
-    def test_3_host_optimizer_matches_device_optimizer(self):
-        self.skipTest("9B runs the device optimizer; two 9B trainer states do not fit beside each other.")
 
 
 class RLOracle9BTP2Test(RLOracle9BTP1Test):

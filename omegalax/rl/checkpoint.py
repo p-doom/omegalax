@@ -24,7 +24,7 @@ def manager(directory: Path) -> ocp.CheckpointManager:
 def save(mngr: ocp.CheckpointManager, trainer: Trainer, loop_state: dict) -> None:
     """Asynchronous after the device-to-host copy, so the next step may donate the saved buffers."""
     mngr.save(trainer.version, args=ocp.args.Composite(
-        train_state=ocp.args.PyTreeSave({"master": trainer.master, "opt_state": trainer.opt_state}),
+        train_state=ocp.args.PyTreeSave({"master": trainer.params, "opt_state": trainer.opt_state}),
         loop=ocp.args.JsonSave(loop_state),
     ))
 
@@ -36,7 +36,7 @@ def restore(mngr: ocp.CheckpointManager, trainer: Trainer) -> dict:
         raise FileNotFoundError(f"No checkpoint under {mngr.directory}.")
     abstract = jax.tree.map(
         lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding),
-        {"master": trainer.master, "opt_state": trainer.opt_state},
+        {"master": trainer.params, "opt_state": trainer.opt_state},
     )
     restored = mngr.restore(step, args=ocp.args.Composite(
         # Without restore_args orbax ignores the abstract shardings and restores the saved ones.

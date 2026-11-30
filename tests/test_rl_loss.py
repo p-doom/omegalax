@@ -79,7 +79,7 @@ class TrainerTest(absltest.TestCase):
         trainer = Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.0, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1e9,
             eps_low=0.2, eps_high=0.28, tokens_per_microbatch=64, row_tokens=64,
-            logit_tile_tokens=64, pad_id=0, host_optimizer=False, temperature=1.0,
+            logit_tile_tokens=64, pad_id=0, temperature=1.0,
         ))
         rng = np.random.default_rng(0)
         samples = []
@@ -94,7 +94,7 @@ class TrainerTest(absltest.TestCase):
             with jax.set_mesh(trainer.mesh):
                 acc = trainer._zeros(trainer.params)
                 for mb in trainer.microbatches([samples[i] for i in subset], [adv[i] for i in subset]):
-                    acc, _ = trainer._accumulate(trainer.params, acc, trainer._put(mb), jnp.float32(1 / 100))
+                    acc, _ = trainer._accumulate(trainer.params, acc, jax.device_put(mb, trainer._batch_sharding), jnp.float32(1 / 100))
             return jax.tree.leaves(acc)
 
         full, active = grads([0, 1, 2, 3]), grads([0, 2])

@@ -34,7 +34,6 @@ class TrainConfig:
     row_tokens: int
     logit_tile_tokens: int
     pad_id: int
-    host_optimizer: bool
     # The sampling temperature: the trainer scores the distribution the engine samples from.
     temperature: float
 
@@ -59,7 +58,7 @@ def _metric_sums(logp_BT, entropy_BT, log_ratio_BT, clipped_BT, mask_BT, fresh_B
 
 
 class Trainer:
-    """Owns float32 params on ``mesh`` and the optimizer state (on ``mesh`` or in host memory).
+    """Owns float32 params on ``mesh`` and the optimizer state on ``mesh``.
 
     ``step`` packs samples into microbatches of ``tokens_per_microbatch // row_tokens`` rows of
     ``row_tokens`` (one compiled shape), sums token-normalized gradients and applies one AdamW update.
@@ -97,17 +96,8 @@ class Trainer:
                 weight_decay=cfg.weight_decay, mask=decay_mask,
             ),
         )
-        self._param_shardings = param_shardings
-        # With host_optimizer the float32 master copy and the Adam moments live in host memory and
-        # the update runs on a one-device CPU mesh; the devices keep the params and gradient sum.
-        if cfg.host_optimizer:
-            self._opt_mesh = jax.make_mesh((1, 1, 1), self.mesh.axis_names, devices=jax.devices("cpu")[:1])
-            self._opt_shardings = jax.tree.map(lambda _: NamedSharding(self._opt_mesh, P()), self.params)
-        else:
-            self._opt_mesh, self._opt_shardings = self.mesh, param_shardings
-        self.master = jax.device_put(self.params, self._opt_shardings)
-        with jax.set_mesh(self._opt_mesh):
-            self.opt_state = jax.jit(self.tx.init)(self.master)
+        with jax.set_mesh(self.mesh):
+            self.opt_state = jax.jit(self.tx.init)(self.params)
         self._zeros = jax.jit(
             lambda p: jax.tree.map(jnp.zeros_like, p), out_shardings=param_shardings
         )
@@ -118,9 +108,9 @@ class Trainer:
         self._apply = jax.jit(
             self._apply_fn,
             donate_argnums=(0, 1),
-            out_shardings=(self._opt_shardings, jax.tree.map(lambda x: x.sharding, self.opt_state), None),
+            out_shardings=(param_shardings, jax.tree.map(lambda x: x.sharding, self.opt_state), None),
         )
-        self._logprobs = jax.jit(self._logprobs_fn)
+        self._logprobs = jax.jit(lambda params, tokens, segment_ids: self._forward(params, tokens, segment_ids)[0])
         self.version = 0
 
     def _forward(self, params, tokens_BT, segment_ids_BT):
@@ -155,13 +145,9 @@ class Trainer:
         updates, opt_state = self.tx.update(grads, opt_state, params)
         return optax.apply_updates(params, updates), opt_state, grad_norm
 
-    def restore(self, master, opt_state, version: int) -> None:
-        """Continues from a saved master and optimizer state, placed like this trainer's."""
-        self.master, self.opt_state, self.version = master, opt_state, version
-        self.params = jax.device_put(master, self._param_shardings)
-
-    def _logprobs_fn(self, params, tokens_BT, segment_ids_BT):
-        return self._forward(params, tokens_BT, segment_ids_BT)[0]
+    def restore(self, params, opt_state, version: int) -> None:
+        """Continues from saved params and optimizer state, placed like this trainer's."""
+        self.params, self.opt_state, self.version = params, opt_state, version
 
     def _pack(self, lengths: Sequence[int]) -> tuple[int, list[tuple[int, int]]]:
         """First-fit decreasing into rows of ``row_tokens``: the number of rows (a whole number of
@@ -204,24 +190,20 @@ class Trainer:
             packed["advantage"][r, seg] = advantages[i]
         return [{k: v[j : j + self._rows] for k, v in packed.items()} for j in range(0, rows, self._rows)]
 
-    def _put(self, mb):
-        return {k: jax.device_put(v, self._batch_sharding) for k, v in mb.items()}
-
     def warmup(self) -> float:
         """Compiles the gradient program on all-masked rows, and the update ahead of time (it then
         loads from the persistent compilation cache)."""
         t0 = time.perf_counter()
         shape = (self._rows, self.cfg.row_tokens)
-        masked = self._put({
+        masked = jax.device_put({
             k: np.zeros(shape, np.int32 if k in ("tokens", "segment_ids") else np.float32)
             for k in ("tokens", "segment_ids", "mask", "behavior_logp", "fresh", "advantage")
-        })
+        }, self._batch_sharding)
         with jax.set_mesh(self.mesh):
             # The first trace extends JAX's trace context, which keys every jit cache.
             self._accumulate.trace(self.params, self.params, masked, np.float32(0.0))
             acc, _ = self._accumulate(self.params, self._zeros(self.params), masked, np.float32(0.0))
-        with jax.set_mesh(self._opt_mesh):
-            self._apply.lower(self.master, self.opt_state, jax.device_put(acc, self._opt_shardings)).compile()
+            self._apply.lower(self.params, self.opt_state, acc).compile()
         jax.block_until_ready(acc)
         return time.perf_counter() - t0
 
@@ -239,13 +221,9 @@ class Trainer:
             acc = self._zeros(self.params)
             sums = []
             for mb in mbs:
-                acc, m = self._accumulate(self.params, acc, self._put(mb), inv_tokens)
+                acc, m = self._accumulate(self.params, acc, jax.device_put(mb, self._batch_sharding), inv_tokens)
                 sums.append(m)
-        with jax.set_mesh(self._opt_mesh):
-            self.master, self.opt_state, grad_norm = self._apply(
-                self.master, self.opt_state, jax.device_put(acc, self._opt_shardings)
-            )
-        self.params = jax.device_put(self.master, self._param_shardings)
+            self.params, self.opt_state, grad_norm = self._apply(self.params, self.opt_state, acc)
         sums = jax.device_get(sums)
         # Per-token |log pi - log mu| on trained tokens, for quantiles and Miles' sample mean.
         per_token, per_sample = [np.zeros(0)], [np.zeros(0)]
@@ -256,7 +234,6 @@ class Trainer:
             per_sample.append(num[den > 0] / den[den > 0])
         per_token, per_sample = np.concatenate(per_token), np.concatenate(per_sample)
         totals = {k: sum(float(s[k]) for s in sums) for k in (sums[0] if sums else ())}
-        jax.block_until_ready(self.params)
         grad_norm = float(grad_norm)
         # Raised before the caller pushes or checkpoints the update.
         if not np.isfinite(grad_norm):
