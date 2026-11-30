@@ -17,7 +17,8 @@ from transformers import AutoTokenizer
 from omegalax.engine import Engine, EngineConfig, Request
 from omegalax.rl.rollout import RolloutConfig, Sample, rollout_group
 from omegalax.rl.trainer import TrainConfig, Trainer
-from omegalax.rl.weights import WeightSync, engine_replica, load_causal_lm, sub_mesh
+from omegalax.text import api as text_api
+from omegalax.rl.weights import WeightSync, engine_replica, sub_mesh
 from tests.real_weights import requires_real_weights
 
 # TOLERANCES.md (1): engine vs trainer forward.
@@ -73,7 +74,8 @@ class RLOracleTest(absltest.TestCase):
         cls.tok = AutoTokenizer.from_pretrained(path)
         eos = cls.tok.convert_tokens_to_ids("<|im_end|>")
         cls.pad = cls.tok.convert_tokens_to_ids("<|endoftext|>")
-        model, cfg = load_causal_lm(path, sub_mesh(devices[: cls.TRAINER], 1, cls.TRAINER, 1))
+        with jax.set_mesh(sub_mesh(devices[: cls.TRAINER], 1, cls.TRAINER, 1)):
+            model, cfg = text_api.load_pretrained(path)
         cls.trainer = Trainer(
             model,
             cfg,
@@ -187,7 +189,8 @@ class RLOracleTest(absltest.TestCase):
         adv = [1.0, -1.0, 0.5, -0.5]
         states = []
         for host in (False, True):
-            model, cfg = load_causal_lm(path, sub_mesh(jax.devices()[: self.TRAINER], 1, self.TRAINER, 1))
+            with jax.set_mesh(sub_mesh(jax.devices()[: self.TRAINER], 1, self.TRAINER, 1)):
+                model, cfg = text_api.load_pretrained(path)
             trainer = Trainer(model, cfg, dataclasses.replace(self.trainer.cfg, host_optimizer=host))
             del model
             trainer.warmup()

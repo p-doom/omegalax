@@ -19,10 +19,15 @@ from omegalax.models.params_utils import (
     write_moe_experts_to_hf,
 )
 from .config import Qwen3_5Config
-from .loader import _get_non_expert_mapping, create_qwen3_5_from_safetensors
+from .loader import (
+    _get_non_expert_mapping,
+    create_qwen3_5_causal_lm_from_safetensors,
+    create_qwen3_5_from_safetensors,
+)
 from .model import Qwen3_5ForConditionalGeneration
 
 __all__ = [
+    "create_qwen3_5_causal_lm_from_safetensors",
     "create_qwen3_5_from_safetensors",
     "export_qwen3_5_to_safetensors",
     "qwen3_5_to_hf_config_dict",

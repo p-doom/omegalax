@@ -25,8 +25,8 @@ from omegalax.models.params_utils import (
     map_to_bonsai_key,
     stoi,
 )
-from .config import Qwen3_5Config, make_config_from_hf
-from .model import Qwen3_5ForConditionalGeneration
+from .config import Qwen3_5Config, Qwen3_5TextConfig, make_config_from_hf
+from .model import Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration
 
 
 def _assert_config(cfg: Qwen3_5Config, hf_cfg: dict):
@@ -261,6 +261,21 @@ def create_qwen3_5_from_safetensors(
     dp_size: int | None = None,
 ) -> tuple[Qwen3_5ForConditionalGeneration, Qwen3_5Config]:
     """Load HuggingFace Qwen3.5 safetensors into a JAX Qwen3.5 model."""
+    return _load(file_dir, tp_size, fsdp_size, dp_size, text_only=False)
+
+
+def create_qwen3_5_causal_lm_from_safetensors(
+    file_dir: str,
+    *,
+    tp_size: int | None = None,
+    fsdp_size: int | None = None,
+    dp_size: int | None = None,
+) -> tuple[Qwen3_5ForCausalLM, Qwen3_5TextConfig]:
+    """Load the text model of HuggingFace Qwen3.5 safetensors; the vision weights are never read."""
+    return _load(file_dir, tp_size, fsdp_size, dp_size, text_only=True)
+
+
+def _load(file_dir, tp_size, fsdp_size, dp_size, *, text_only: bool):
     mesh = ensure_mesh(tp_size=tp_size, fsdp_size=fsdp_size, dp_size=dp_size)
 
     path = epath.Path(file_dir).expanduser()
@@ -276,7 +291,9 @@ def create_qwen3_5_from_safetensors(
 
     with mesh_rules(mesh):
         model = nnx.eval_shape(
-            lambda: Qwen3_5ForConditionalGeneration(cfg, rngs=nnx.Rngs(params=0))
+            lambda: Qwen3_5ForCausalLM(text_cfg, rngs=nnx.Rngs(params=0))
+            if text_only
+            else Qwen3_5ForConditionalGeneration(cfg, rngs=nnx.Rngs(params=0))
         )
         graph_def, abs_state = nnx.split(model)
         placement = dict(mesh=mesh, pspec_dict=nnx.to_pure_dict(nnx.get_partition_spec(abs_state)))
@@ -382,6 +399,8 @@ def create_qwen3_5_from_safetensors(
                 # The multi-token-prediction head is not part of the model.
                 if torch_key.startswith("mtp."):
                     continue
+                if text_only and torch_key.startswith("model.visual."):
+                    continue
                 # A tied model has no head of its own; HF ignores a saved one too.
                 if cfg.text_config.tie_word_embeddings and torch_key == "lm_head.weight":
                     continue
@@ -470,7 +489,7 @@ def create_qwen3_5_from_safetensors(
     from omegalax.models.sharding_runtime import _finalize_q_shardings
 
     _finalize_q_shardings(model, mesh)
-    return model, cfg
+    return model, (text_cfg if text_only else cfg)
 
 
 def get_all_key_mappings():

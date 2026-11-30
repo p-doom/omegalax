@@ -32,6 +32,7 @@ from flax import nnx
 from omegalax import export as export_lib
 from omegalax import registry
 from omegalax.distributed.mesh import ensure_mesh, mesh_rules
+from omegalax.text import api as text_api
 from omegalax.trainers import checkpoint_utils
 from omegalax.vlm import api as vlm_api
 
@@ -75,13 +76,11 @@ flags.DEFINE_float("lr_end_factor", 0.0, "LR-schedule end factor (not saved).")
 
 
 def _load_text_model():
-    # NB: text_api currently has no load_pretrained; re-using init_model here
-    # would silently export random weights (cf. the VLM-path fix below).
-    # If text export becomes needed, mirror vlm_api.load_pretrained: snapshot
-    # download + create_qwen3{,_5}_from_safetensors.
-    raise NotImplementedError(
-        "Text export not yet wired to load_pretrained; would silently export "
-        "random weights. Add text_api.load_pretrained first."
+    return text_api.load_pretrained(
+        FLAGS.model_id,
+        tp_size=FLAGS.tp_size,
+        fsdp_size=FLAGS.fsdp_size,
+        dp_size=FLAGS.dp_size,
     )
 
 

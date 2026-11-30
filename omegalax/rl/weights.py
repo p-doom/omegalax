@@ -13,11 +13,7 @@ from jax.sharding import NamedSharding
 from omegalax.distributed.mesh import mesh_rules
 from omegalax.engine import Engine
 from omegalax.engine.engine import _inference_layout, _put
-from omegalax.models.qwen3.loader import create_qwen3_from_safetensors
-from omegalax.models.qwen3_5.loader import create_qwen3_5_from_safetensors
-from omegalax.models.qwen3_5.model import Qwen3_5ForCausalLM
 from omegalax.models.sharding_runtime import _finalize_q_shardings
-from omegalax.models.qwen3.model import Qwen3
 from omegalax.text import api as text_api
 
 _AXES = ("tp", "fsdp", "dp")
@@ -29,40 +25,13 @@ def sub_mesh(devices: Sequence[jax.Device], tp: int, fsdp: int, dp: int) -> jax.
     return jax.make_mesh((tp, fsdp, dp), _AXES, devices=list(devices))
 
 
-def _model_class(cfg):
-    return Qwen3_5ForCausalLM if isinstance(cfg, text_api.Qwen3_5TextConfig) else Qwen3
-
-
-def load_causal_lm(path: str, mesh: jax.sharding.Mesh) -> tuple[nnx.Module, object]:
-    """Text-only causal LM from a HF safetensors directory, sharded on ``mesh``."""
-    cfg = text_api.align_config_to_mesh(text_api.resolve_config(path), mesh)
-    sizes = {a: int(mesh.shape[a]) for a in _AXES}
-    with jax.set_mesh(mesh):
-        if isinstance(cfg, text_api.Qwen3_5TextConfig):
-            vlm, _ = create_qwen3_5_from_safetensors(
-                path, tp_size=sizes["tp"], fsdp_size=sizes["fsdp"], dp_size=sizes["dp"]
-            )
-            with mesh_rules(mesh):
-                abstract = nnx.eval_shape(lambda: Qwen3_5ForCausalLM(cfg, rngs=nnx.Rngs(0)))
-            state = nnx.state(abstract)
-            vlm_state = nnx.to_pure_dict(nnx.state(vlm))
-            nnx.replace_by_pure_dict(state, {k: v for k, v in vlm_state.items() if k != "vision"})
-            model = nnx.merge(nnx.graphdef(abstract), state)
-            _finalize_q_shardings(model, mesh)
-        else:
-            model = create_qwen3_from_safetensors(
-                path, tp_size=sizes["tp"], fsdp_size=sizes["fsdp"], dp_size=sizes["dp"]
-            )
-    return model, cfg
-
-
 def engine_replica(params: dict, cfg, mesh: jax.sharding.Mesh) -> nnx.Module:
     """``params`` (the trainer's pure dict, FSDP-sharded on its own devices) as a model on
     ``mesh`` in the engine's inference dtypes, built device to device piece by piece like a
     weight push (``Engine.update_weights``)."""
     cfg = text_api.align_config_to_mesh(cfg, mesh)
     with mesh_rules(mesh):
-        abstract = nnx.eval_shape(lambda: _model_class(cfg)(cfg, rngs=nnx.Rngs(0)))
+        abstract = nnx.eval_shape(lambda: text_api.model_class(cfg)(cfg, rngs=nnx.Rngs(0)))
         specs = jax.tree.leaves(nnx.get_partition_spec(nnx.state(abstract)))
     state = jax.tree.map(lambda x: x, nnx.state(abstract))
     nnx.replace_by_pure_dict(state, params)

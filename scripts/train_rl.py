@@ -28,7 +28,8 @@ from omegalax.engine import Engine, EngineConfig, fit_num_pages
 from omegalax.rl import checkpoint, loop
 from omegalax.rl.rollout import RolloutConfig
 from omegalax.rl.trainer import TrainConfig, Trainer
-from omegalax.rl.weights import WeightSync, engine_replica, load_causal_lm, sub_mesh
+from omegalax.text import api as text_api
+from omegalax.rl.weights import WeightSync, engine_replica, sub_mesh
 
 FLAGS = flags.FLAGS
 flags.DEFINE_string("model_path", None, "HF safetensors directory.", required=True)
@@ -123,7 +124,8 @@ def main(argv):
     t0 = time.perf_counter()
     if nt % FLAGS.trainer_dp:
         raise ValueError(f"trainer_dp={FLAGS.trainer_dp} does not divide trainer_devices={nt}.")
-    model, cfg = load_causal_lm(FLAGS.model_path, sub_mesh(devices[:nt], 1, nt // FLAGS.trainer_dp, FLAGS.trainer_dp))
+    with jax.set_mesh(sub_mesh(devices[:nt], 1, nt // FLAGS.trainer_dp, FLAGS.trainer_dp)):
+        model, cfg = text_api.load_pretrained(FLAGS.model_path)
     trainer = Trainer(
         model,
         cfg,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 
 import jax
 import jax.numpy as jnp
@@ -103,6 +104,30 @@ def init_model(
     cfg = align_config_to_mesh(cfg, mesh)
 
     return init_model_sharded(model_class(cfg), cfg, rng, mesh, axis_rules_for_mesh(mesh)), cfg
+
+
+def load_pretrained(
+    model_id_or_path: str,
+    *,
+    tp_size: int | None = None,
+    fsdp_size: int | None = None,
+    dp_size: int | None = None,
+) -> tuple[nnx.Module, TextConfig]:
+    """Load a text-only model (Qwen3, or the text model of a Qwen3.5 checkpoint) from HuggingFace
+    safetensors: a local directory or a Hub id. Without sizes, the active mesh is used."""
+    from huggingface_hub import snapshot_download
+
+    from omegalax.models.qwen3.loader import create_qwen3_from_safetensors
+    from omegalax.models.qwen3_5 import create_qwen3_5_causal_lm_from_safetensors
+
+    path = model_id_or_path if os.path.isdir(model_id_or_path) else snapshot_download(model_id_or_path)
+    cfg = resolve_config(path)
+    mesh = ensure_mesh(tp_size=tp_size, fsdp_size=fsdp_size, dp_size=dp_size)
+    if isinstance(cfg, Qwen3_5TextConfig):
+        with jax.set_mesh(mesh):
+            return create_qwen3_5_causal_lm_from_safetensors(path)
+    with jax.set_mesh(mesh):
+        return create_qwen3_from_safetensors(path), align_config_to_mesh(cfg, mesh)
 
 
 def model_class(cfg: TextConfig) -> type[nnx.Module]:

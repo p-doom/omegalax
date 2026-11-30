@@ -21,7 +21,8 @@ from omegalax.engine import Engine, EngineConfig
 from omegalax.rl import loop
 from omegalax.rl.rollout import RolloutConfig
 from omegalax.rl.trainer import TrainConfig, Trainer
-from omegalax.rl.weights import WeightSync, engine_replica, load_causal_lm, sub_mesh
+from omegalax.text import api as text_api
+from omegalax.rl.weights import WeightSync, engine_replica, sub_mesh
 from tests.real_weights import requires_real_weights
 
 LOGP_MEAN, LOGP_P99 = 0.03, 0.30
@@ -70,7 +71,8 @@ class AsyncInvariantsTest(absltest.TestCase):
         path = snapshot_download("Qwen/Qwen3.5-0.8B")
         tok = AutoTokenizer.from_pretrained(path)
         eos, pad = tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")
-        model, cfg = load_causal_lm(path, sub_mesh(devices[:1], 1, 1, 1))
+        with jax.set_mesh(sub_mesh(devices[:1], 1, 1, 1)):
+            model, cfg = text_api.load_pretrained(path)
         # A large lr makes consecutive versions' logprobs clearly distinguishable.
         trainer = RecordingTrainer(model, cfg, TrainConfig(
             lr=3e-5, weight_decay=0.0, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
