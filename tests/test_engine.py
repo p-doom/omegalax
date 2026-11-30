@@ -2,6 +2,7 @@
 
 import collections
 import dataclasses
+import gc
 import logging
 import os
 import time
@@ -610,6 +611,9 @@ class PoolSizingTest(absltest.TestCase):
             max_group=4,
             max_sessions=8,
         )
+        # Earlier tests' engines sit in reference cycles; collected inside fit_num_pages, they
+        # would hand it GBs this measurement does not see.
+        gc.collect()
         stats = jax.devices()[0].memory_stats()
         free = stats["bytes_limit"] - stats["bytes_in_use"]
         with self.assertRaises(ValueError):
