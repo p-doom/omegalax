@@ -400,7 +400,10 @@ class Engine:
                         cast = lambda x, d=d, axis=axis, order=order: _reorder(x.astype(d), axis, order)
                     to_inference = jax.jit(cast).lower(a).compile()
                     # A push writes the cast leaf into the old one's buffer (donated), in place.
-                    write = jax.jit(lambda old, x, cast=cast: cast(x), donate_argnums=0)
+                    # keep_unused: jit prunes an unused argument, and a pruned donation never aliases.
+                    write = jax.jit(
+                        lambda old, x, cast=cast: cast(x), donate_argnums=0, keep_unused=True
+                    )
                     executables[sig] = to_inference, write.lower(to_inference.out_info, a).compile()
                 self._to_inference.append(executables[sig][0])
                 self._write.append(executables[sig][1])
