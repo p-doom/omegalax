@@ -104,7 +104,7 @@ def init_model(
 
 def build_optimizer(
     model: nnx.Module,
-    lr_schedule_fn: optax.Schedule | float,
+    lr_schedule_fn: optax.Schedule,
     train_cfg: TrainConfig,
     *,
     wrt=nnx.Param,

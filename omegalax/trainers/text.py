@@ -403,11 +403,7 @@ def run_sft(
             accum_time += micro_delta
 
         with jax.default_device("cpu"):
-            current_lr = (
-                float(lr_schedule_fn(step_idx))
-                if callable(lr_schedule_fn)
-                else float(lr_schedule_fn)
-            )
+            current_lr = float(lr_schedule_fn(step_idx))
         window_metrics = {
             "loss": accum_loss / accum_steps,
             "grad_norm": accum_grad_norm / accum_steps,
