@@ -122,13 +122,14 @@ def init_model(
     mesh = ensure_mesh(tp_size=tp_size, fsdp_size=fsdp_size, dp_size=dp_size)
     cfg = align_config_to_mesh(cfg, mesh)
 
-    axis_rules = axis_rules_for_mesh(mesh)
+    return init_model_sharded(model_class(cfg), cfg, rng, mesh, axis_rules_for_mesh(mesh)), cfg
+
+
+def model_class(cfg: VLMConfig) -> type[nnx.Module]:
     if isinstance(cfg, Qwen3_5Config):
-        model = init_model_sharded(Qwen3_5ForConditionalGeneration, cfg, rng, mesh, axis_rules)
-        return model, cfg
+        return Qwen3_5ForConditionalGeneration
     if isinstance(cfg, Qwen3VLConfig):
-        model = init_model_sharded(Qwen3VL, cfg, rng, mesh, axis_rules)
-        return model, cfg
+        return Qwen3VL
     raise ValueError(f"Unsupported VLM config type: {type(cfg)}")
 
 
