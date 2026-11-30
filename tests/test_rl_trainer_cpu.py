@@ -46,7 +46,7 @@ class FsdpTrainerTest(absltest.TestCase):
         trainer = Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
             eps_low=0.2, eps_high=0.28, tokens_per_microbatch=256, row_tokens=128,
-            logit_tile_tokens=64, pad_id=0, host_optimizer=host_optimizer,
+            logit_tile_tokens=64, pad_id=0, host_optimizer=host_optimizer, temperature=1.0,
         ))
         rng = np.random.default_rng(0)
         samples = [
@@ -119,7 +119,7 @@ class GradientSumTest(absltest.TestCase):
         trainer = Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
             eps_low=0.2, eps_high=0.28, tokens_per_microbatch=64 * 32, row_tokens=64,
-            logit_tile_tokens=64, pad_id=0, host_optimizer=False,
+            logit_tile_tokens=64, pad_id=0, host_optimizer=False, temperature=1.0,
         ))
         rng = np.random.default_rng(0)
         a, b = (rng.integers(1, 1000, 64).tolist() for _ in range(2))
@@ -150,7 +150,7 @@ class PackingTest(absltest.TestCase):
         trainer = Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
             eps_low=0.2, eps_high=0.28, tokens_per_microbatch=512, row_tokens=512,
-            logit_tile_tokens=128, pad_id=0, host_optimizer=False,
+            logit_tile_tokens=128, pad_id=0, host_optimizer=False, temperature=1.0,
         ))
         rng = np.random.default_rng(0)
         # 64 and 128 fill their chunks, so the next segment in the row starts right after a real token.
@@ -202,7 +202,7 @@ class CheckpointTest(absltest.TestCase):
         return Trainer(model, cfg, TrainConfig(
             lr=1e-3, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8, max_grad_norm=1.0,
             eps_low=0.2, eps_high=0.28, tokens_per_microbatch=256, row_tokens=128,
-            logit_tile_tokens=64, pad_id=0, host_optimizer=False,
+            logit_tile_tokens=64, pad_id=0, host_optimizer=False, temperature=1.0,
         ))
 
     def _batch(self, seed):

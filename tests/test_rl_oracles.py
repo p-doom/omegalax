@@ -81,7 +81,7 @@ class RLOracleTest(absltest.TestCase):
             TrainConfig(
                 lr=cls.LR, weight_decay=0.1, adam_b1=0.9, adam_b2=0.98, adam_eps=1e-8,
                 max_grad_norm=1.0, eps_low=0.2, eps_high=0.28, tokens_per_microbatch=2560 * cls.TRAINER,
-                row_tokens=2560, logit_tile_tokens=4096, pad_id=cls.pad, host_optimizer=False,
+                row_tokens=2560, logit_tile_tokens=4096, pad_id=cls.pad, host_optimizer=False, temperature=1.0,
             ),
         )
         cls.sync = WeightSync(cls.trainer.graphdef, cls.trainer.params)

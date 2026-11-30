@@ -147,6 +147,7 @@ def main(argv):
             row_tokens=FLAGS.row_tokens,
             logit_tile_tokens=FLAGS.logit_tile_tokens, pad_id=pad,
             host_optimizer=FLAGS.host_optimizer,
+            temperature=FLAGS.temperature,
         ),
     )
     del model

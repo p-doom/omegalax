@@ -11,9 +11,11 @@ def token_logprobs(
     lm_head_DV: jax.Array,
     tokens_BT: jax.Array,
     num_tiles: int,
+    temperature: float,
     logits_out_sharding=None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Log-probability and entropy of the next-token distribution, tiled over the sequence.
+    """Log-probability and entropy of the next-token distribution at the sampling ``temperature``
+    (the distribution the engine samples from), tiled over the sequence.
 
     ``logp_BT[:, t]`` scores ``tokens_BT[:, t]`` given ``tokens_BT[:, :t]``; column 0 is zero.
     Logits are float32 and exist one tile at a time, in the backward pass too.
@@ -31,7 +33,7 @@ def token_logprobs(
     def tile(h_BCD, tgt_BC):
         logits_BCV = jnp.einsum(
             "BCD,DV->BCV", h_BCD, lm_head_DV, out_sharding=logits_out_sharding
-        ).astype(jnp.float32)
+        ).astype(jnp.float32) / temperature
         # One-hot dot instead of take_along_axis: the vocab axis may be TP-sharded.
         one_hot_BCV = jax.nn.one_hot(tgt_BC, logits_BCV.shape[-1], dtype=jnp.float32)
         lse_BC = jax.nn.logsumexp(logits_BCV, axis=-1)
