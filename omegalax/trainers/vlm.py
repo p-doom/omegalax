@@ -124,16 +124,6 @@ def _train_state(optimizer: MixedPrecisionOptimizer, rng: jax.Array) -> dict[str
     return {"optimizer": nnx.state(optimizer), "rng": rng}
 
 
-def _abstract_train_state(optimizer: MixedPrecisionOptimizer, rng: jax.Array) -> dict[str, object]:
-    return {
-        "optimizer": jax.tree.map(
-            lambda value: jax.ShapeDtypeStruct(value.shape, value.dtype, sharding=value.sharding),
-            nnx.state(optimizer),
-        ),
-        "rng": jax.ShapeDtypeStruct(rng.shape, rng.dtype, sharding=rng.sharding),
-    }
-
-
 def _make_checkpoint_manager(
     save_dir: Path,
     save_interval: int | None,
@@ -200,41 +190,6 @@ def _save_sft_checkpoint(
     train_state = _train_state(optimizer, rng)
     save_args = checkpoint_utils.make_grain_save_args(train_state, input_iter)
     checkpoint_manager.save(step, args=save_args)
-
-
-def _restore_sft_checkpoint(
-    checkpoint_manager: ocp.CheckpointManager,
-    optimizer: MixedPrecisionOptimizer,
-    rng: jax.Array,
-    input_iter: checkpoint_utils.GrainIterator,
-) -> tuple[MixedPrecisionOptimizer, int, jax.Array, checkpoint_utils.GrainIterator]:
-    latest_step = checkpoint_manager.latest_step()
-    if latest_step is None:
-        raise ValueError("No checkpoint found to restore.")
-
-    abstract_state = _abstract_train_state(optimizer, rng)
-    restore_args = checkpoint_utils.make_grain_restore_args(abstract_state, input_iter)
-    restored = checkpoint_manager.restore(latest_step, args=restore_args)
-    train_state = restored["train_state"]
-    # Canonicalize restored opt-state dtypes against the freshly-built
-    # optimizer's expectations: some prior checkpoints stored Adam's first
-    # moment in bf16; the optimizer now uses optax's default (fp32), so
-    # MultiSteps (grad_accum) would otherwise see a dtype mismatch between
-    # the passthrough branch (restored dtype) and the active-step branch
-    # (optax's expected dtype) and lax.cond would reject it at trace time.
-    expected_state = nnx.state(optimizer)
-    restored_state = jax.tree.map(
-        lambda exp, got: got.astype(exp.dtype) if exp.dtype != got.dtype else got,
-        expected_state,
-        train_state["optimizer"],
-    )
-    nnx.update(optimizer, restored_state)
-    return (
-        optimizer,
-        int(latest_step),
-        train_state["rng"],
-        checkpoint_utils.restored_input_iter(restored),
-    )
 
 
 def make_sft_train_step(cfg, pad_id: int = 0, *, wrt=nnx.Param, num_loss_tiles: int = 4):
@@ -465,50 +420,12 @@ def run_sft(
         stable_fraction=train_cfg.lr_stable_fraction,
     )
 
-    if not will_resume and isinstance(model_id_or_cfg, str):
-        model, model_cfg = vlm_api.load_pretrained(
-            model_id_or_cfg,
-            tp_size=tp_size,
-            fsdp_size=fsdp_size,
-            dp_size=dp_size,
-        )
-        model_cfg = vlm_api.align_config_to_mesh(model_cfg, mesh)
-        startup_log("loaded pretrained model")
-    else:
-        model, model_cfg = vlm_api.init_model(
-            model_cfg,
-            init_rng,
-            tp_size=tp_size,
-            fsdp_size=fsdp_size,
-            dp_size=dp_size,
-        )
-        startup_log("initialized model (random init)")
-    if wandb_run is not None and is_primary_process:
-        wandb_run.config.update(
-            {"model_cfg": export_lib.model_config_to_hf_dict(model_cfg)},
-            allow_val_change=True,
-        )
-    from omegalax.models.sharding_runtime import set_attn_backend
-
-    set_attn_backend(model, text_backend=text_attn_backend)
-    startup_log(f"set attn backend: text={text_attn_backend}")
     if train_cfg.enable_lora and train_cfg.freeze_vision_tower:
         raise ValueError(
             "--enable_lora already freezes the vision tower; "
             "--freeze_vision_tower is redundant. Pass at most one."
         )
     if train_cfg.enable_lora:
-        with mesh_rules(mesh):
-            n_wrapped = inject_lora(
-                model,
-                r=train_cfg.lora_rank,
-                alpha=train_cfg.lora_alpha,
-                rngs=nnx.Rngs(train_cfg.seed),
-            )
-        startup_log(
-            f"LoRA enabled: r={train_cfg.lora_rank} alpha={train_cfg.lora_alpha} "
-            f"wrapped {n_wrapped} text-decoder Linear projections; vision frozen"
-        )
         wrt_filter = LoRAParam
     elif train_cfg.freeze_vision_tower:
         wrt_filter = _trainable_non_vision
@@ -518,15 +435,67 @@ def run_sft(
     else:
         wrt_filter = nnx.Param
 
-    if log_memory:
-        log_pytree_bytes("params (after load)", nnx.state(model, nnx.Param), save_dir=save_path)
-        log_device_memory("after model load", save_dir=save_path)
+    def _build_optimizer(model: nnx.Module) -> MixedPrecisionOptimizer:
+        if train_cfg.enable_lora:
+            n_wrapped = inject_lora(
+                model,
+                r=train_cfg.lora_rank,
+                alpha=train_cfg.lora_alpha,
+                rngs=nnx.Rngs(train_cfg.seed),
+            )
+            startup_log(
+                f"LoRA enabled: r={train_cfg.lora_rank} alpha={train_cfg.lora_alpha} "
+                f"wrapped {n_wrapped} text-decoder Linear projections; vision frozen"
+            )
+        return build_optimizer(model, lr_schedule_fn, train_cfg, wrt=wrt_filter)
 
-    with mesh_rules(mesh):
-        optimizer = build_optimizer(model, lr_schedule_fn, train_cfg, wrt=wrt_filter)
+    start_step = 0
+    if will_resume:
+        with mesh_rules(mesh):
+            abstract_optimizer = nnx.eval_shape(
+                lambda: _build_optimizer(
+                    vlm_api.model_class(model_cfg)(model_cfg, rngs=nnx.Rngs(0))
+                )
+            )
+        optimizer, start_step, rng, data_iter = checkpoint_utils.restore_train_state(
+            checkpoint_manager, abstract_optimizer, mesh, rng, data_iter
+        )
+        rng = jax.device_put(rng, replicated_rng_sharding)
+        startup_log(f"restored checkpoint at step {start_step}")
+    else:
+        if isinstance(model_id_or_cfg, str):
+            model, model_cfg = vlm_api.load_pretrained(
+                model_id_or_cfg,
+                tp_size=tp_size,
+                fsdp_size=fsdp_size,
+                dp_size=dp_size,
+            )
+            model_cfg = vlm_api.align_config_to_mesh(model_cfg, mesh)
+            startup_log("loaded pretrained model")
+        else:
+            model, model_cfg = vlm_api.init_model(
+                model_cfg,
+                init_rng,
+                tp_size=tp_size,
+                fsdp_size=fsdp_size,
+                dp_size=dp_size,
+            )
+            startup_log("initialized model (random init)")
+        with mesh_rules(mesh):
+            optimizer = _build_optimizer(model)
+    if wandb_run is not None and is_primary_process:
+        wandb_run.config.update(
+            {"model_cfg": export_lib.model_config_to_hf_dict(model_cfg)},
+            allow_val_change=True,
+        )
+    from omegalax.models.sharding_runtime import set_attn_backend
+
+    set_attn_backend(optimizer.model, text_backend=text_attn_backend)
+    startup_log(f"set attn backend: text={text_attn_backend}")
 
     startup_log("built optimizer")
     if log_memory:
+        log_pytree_bytes("params", nnx.state(optimizer.model, nnx.Param), save_dir=save_path)
         log_pytree_bytes("optimizer.opt_state", nnx.state(optimizer.opt_state), save_dir=save_path)
         log_pytree_bytes("optimizer (params + state)", nnx.state(optimizer), save_dir=save_path)
         log_top_leaves_with_paths(
@@ -561,14 +530,6 @@ def run_sft(
         _write_lora_metadata(save_path, train_cfg)
     if checkpoint_manager is not None:
         startup_log(f"checkpoint manager ready at {save_path!r}")
-
-    start_step = 0
-    if will_resume:
-        optimizer, start_step, rng, data_iter = _restore_sft_checkpoint(
-            checkpoint_manager, optimizer, rng, data_iter
-        )
-        rng = jax.device_put(rng, replicated_rng_sharding)
-        startup_log(f"restored checkpoint at step {start_step}")
 
     last_metrics: dict[str, float] = {}
     prev_metrics: tuple[int, dict[str, jax.Array], datetime.timedelta, float] | None = None
