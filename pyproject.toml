@@ -28,8 +28,6 @@ dependencies = [
   "wandb",
   "grain>=0.2.16",
   "jinja2",
-  "pylatexenc>=2.10",
-  "sympy>=1.14",
 ]
 
 [project.optional-dependencies]

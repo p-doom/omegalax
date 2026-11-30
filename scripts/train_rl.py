@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import importlib
 import json
-import multiprocessing
 import os
 import time
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from absl import app, flags
@@ -26,7 +26,6 @@ from transformers import AutoTokenizer
 
 from omegalax.engine import Engine, EngineConfig, fit_num_pages
 from omegalax.rl import checkpoint, loop
-from omegalax.rl.envs import MathEnv, PythonToolEnv
 from omegalax.rl.rollout import RolloutConfig
 from omegalax.rl.trainer import TrainConfig, Trainer
 from omegalax.rl.weights import WeightSync, engine_replica, load_causal_lm, sub_mesh
@@ -68,15 +67,9 @@ flags.DEFINE_list(
     "16,32,64,128,264 left 36 % of decode row-steps empty at 264 sessions.",
 )
 flags.DEFINE_list("extend_buckets", ["512", "1024", "2048", "4096", "8192"], "Engine extend token buckets.")
-flags.DEFINE_enum("env", "math", ["math", "python_tool"], "Single-turn math, or math with a Python tool.")
-flags.DEFINE_bool("thinking", None, "Thinking mode (deepscaler grading) or not (last \\boxed).", required=True)
-flags.DEFINE_integer("max_turns", 16, "python_tool: policy turns per episode.")
-flags.DEFINE_float("tool_timeout_s", 30.0, "python_tool: execution timeout (reported to the policy).")
-flags.DEFINE_integer("tool_memory_gb", 4, "python_tool: address-space limit per execution.")
-flags.DEFINE_integer("tool_output_chars", 4000, "python_tool: output kept per execution.")
-flags.DEFINE_integer("max_tool_procs", 64, "python_tool: concurrent executions.")
-flags.DEFINE_integer("grade_workers", 16, "Reward grading processes.")
-flags.DEFINE_float("grade_timeout_s", 30.0, "Grading timeout; a timed-out sample is missing.")
+flags.DEFINE_string("env", None, "Environment factory as module:callable, called as factory(tokenizer, **env_args) "
+                    "and returning an omegalax.rl.rollout.Env.", required=True)
+flags.DEFINE_string("env_args", "{}", "JSON object of keyword arguments for the environment factory.")
 flags.DEFINE_integer("seed", 0, "Seed for prompt order and sampling keys.")
 flags.DEFINE_string("eval_path", None, "JSONL evaluated with one sample per row.", required=True)
 flags.DEFINE_integer("eval_every", 10, "Steps between evaluations (also one before step 1).")
@@ -117,15 +110,10 @@ def main(argv):
     tokenizer = AutoTokenizer.from_pretrained(FLAGS.model_path)
     eos = (tokenizer.convert_tokens_to_ids("<|im_end|>"), tokenizer.convert_tokens_to_ids("<|endoftext|>"))
     pad = eos[1]
-    grader = ProcessPoolExecutor(FLAGS.grade_workers, mp_context=multiprocessing.get_context("forkserver"))
-    if FLAGS.env == "math":
-        env = MathEnv(tokenizer, grader, FLAGS.grade_timeout_s, thinking=FLAGS.thinking)
-    else:
-        env = PythonToolEnv(
-            tokenizer, grader, FLAGS.grade_timeout_s, thinking=FLAGS.thinking, max_turns=FLAGS.max_turns,
-            tool_timeout_s=FLAGS.tool_timeout_s, tool_memory_bytes=FLAGS.tool_memory_gb << 30,
-            tool_output_chars=FLAGS.tool_output_chars, max_tool_procs=FLAGS.max_tool_procs,
-        )
+    module, _, name = FLAGS.env.partition(":")
+    if not module or not name:
+        raise ValueError(f"--env must be module:callable, got {FLAGS.env!r}.")
+    env = getattr(importlib.import_module(module), name)(tokenizer, **json.loads(FLAGS.env_args))
     eval_tasks = [json.loads(line) for line in open(FLAGS.eval_path)]
     rows = [json.loads(line) for line in open(FLAGS.data_path)] + eval_tasks
     max_context = max(len(env.prompt(r)) for r in rows) + FLAGS.max_response
@@ -250,7 +238,7 @@ def main(argv):
         writer.shutdown()
         for e in engines:
             e.stop()
-        grader.shutdown(cancel_futures=True)
+        env.close()
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ PROMPT = "Solve: what is the sum of the first 50 odd numbers? Think step by step
 
 
 class _ToolTurns:
-    """PROMPT, then two tool-style observations rendered like PythonToolEnv's (from the policy's
+    """PROMPT, then two tool-style observations rendered like a tool environment's (from the policy's
     ``<|im_end|>`` to the next assistant turn); reward 0."""
 
     def __init__(self, tok, rng):

@@ -21,6 +21,12 @@ class Env(Protocol):
     async def reward(self, task: dict, sample: "Sample") -> float:
         """Raises when the reward cannot be computed; the sample is then missing, not zero."""
 
+    def stats(self) -> dict[str, float]:
+        """Environment metrics since the previous call."""
+
+    def close(self) -> None:
+        """Releases the environment's resources (grading or tool processes)."""
+
 
 @dataclasses.dataclass
 class Sample:
