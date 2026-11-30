@@ -133,7 +133,8 @@ class Qwen3TextAttnBackendSwapTest(absltest.TestCase):
             model = Qwen3(cfg=cfg, rngs=nnx.Rngs(params=0))
 
         rng = np.random.RandomState(7)
-        token_ids = jnp.asarray(rng.randint(1, cfg.vocab_size, size=(1, 32), dtype=np.int32))
+        # mosaic_gpu tiles a per-query k_start by 2 * block_q = 128 rows.
+        token_ids = jnp.asarray(rng.randint(1, cfg.vocab_size, size=(1, 128), dtype=np.int32))
         segment_ids = jnp.ones_like(token_ids)
 
         # Default backend ("mosaic_gpu") set by attention.__init__.

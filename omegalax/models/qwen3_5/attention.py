@@ -11,7 +11,8 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 from jax.sharding import PartitionSpec
-from tokamax import dot_product_attention
+
+from omegalax.attention import segment_causal_attention
 
 from .config import Qwen3_5TextConfig
 from .norms import RMSNorm
@@ -116,11 +117,11 @@ class Attention(nnx.Module):
 
         q_BTHK, k_BTGK = apply_text_rope(q_BTHK, k_BTGK, cos_BTK, sin_BTK)
 
-        attn_BTHK = dot_product_attention(
+        attn_BTHK = segment_causal_attention(
             q_BTHK,
             k_BTGK,
             v_BTGK,
-            is_causal=True,
+            segment_ids_BT,
             scale=self.scale,
             implementation=self._attn_backend,
             q_sharding=self._q_sharding,

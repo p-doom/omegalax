@@ -488,9 +488,10 @@ def run_sft(
             {"model_cfg": export_lib.model_config_to_hf_dict(model_cfg)},
             allow_val_change=True,
         )
-    from omegalax.models.sharding_runtime import set_attn_backend
+    from omegalax.models.sharding_runtime import check_text_attn_row_length, set_attn_backend
 
     set_attn_backend(optimizer.model, text_backend=text_attn_backend)
+    check_text_attn_row_length(optimizer.model, train_cfg.seq_len)
     startup_log(f"set attn backend: text={text_attn_backend}")
 
     startup_log("built optimizer")
