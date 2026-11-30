@@ -17,8 +17,6 @@ from omegalax.models.qwen3_5.config import make_config
 from omegalax.text import api as text_api
 
 B, T = 4, 4096
-# The plain-JAX state pass keeps ~3.9 KB/token per layer alive; cross-layer hoisting of the
-# backward's zero-initialized gradient buffers once kept 53.6.
 MAX_KB_PER_TOKEN_PER_LAYER = 6.0
 
 

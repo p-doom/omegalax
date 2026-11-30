@@ -41,7 +41,6 @@ PROMPTS = [
     "What is the derivative of x^3 * sin(x)? Show the steps.",
     "List three differences between TCP and UDP.",
 ]
-# Fixed before optimizing the engine; see the noise floor of trainer attention backends.
 LOGP_MEAN, LOGP_P99, LOGP_P999 = 0.03, 0.30, 0.70
 NEAR_TIE_MARGIN = 1.0
 
@@ -437,7 +436,6 @@ class KVPressureTest(absltest.TestCase):
         engine.stop()
         concurrency = stats["decode_tokens"] / (stats["decode_calls"] * cfg.decode_steps)
         print(stats, f"decode concurrency {concurrency:.2f}")
-        # Decodes evicting the tails of sessions mid-extend held this at 1.3.
         self.assertGreater(concurrency, 2.5)
         # An admitted turn is extended at most once: its context, padded per extend item.
         self.assertGreater(stats["evict_idle"] + stats["evict_waiting"], 0)
@@ -919,12 +917,9 @@ class WeightPushTest(absltest.TestCase):
                 want = jax.device_put(np.asarray(x).astype(a.dtype), a.sharding)
                 self.assertTrue(bool(jnp.array_equal(y, want)))
         self.assertLess(tp2, 1.0)
-        # Miles' 9B row, 0.40 s: blocking per leaf (~420 leaves) alone takes ~0.3 s of it.
         self.assertLess(one, 0.4)
         self.assertLess(both, 1.5 * one)
-        # One bucket per engine (at least push_bucket_bytes, at most that plus the largest leaf,
-        # the 2 GB embedding, split over both trainer devices); a replicated bfloat16 model
-        # would be ~9 GiB per trainer device.
+        # One bucket per engine: at most push_bucket_bytes plus the largest leaf.
         self.assertLess(max(grew), 2.5 * 2**30)
         print(f"engine device grew {engine_grew / 2**30:.2f} GiB")
         self.assertLess(engine_grew, 1.5 * (engine_cfg.push_bucket_bytes + largest))

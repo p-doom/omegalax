@@ -50,14 +50,13 @@ def _kernel(
     rows = q_MK.shape[0]
     row_pos_M = q_pos_ref[n] + jnp.arange(rows, dtype=jnp.int32) // rep
 
-    # The next page id rides in the loop carry so its load is off the K/V address path,
-    # which lets Triton pipeline the K/V loads (~1.4x bandwidth at small batch).
+    # The next page id rides in the loop carry so Triton can pipeline the K/V loads.
     def body(i, carry):
         acc_MK, m_M, l_M, page = carry
         next_page = page_table_ref[n, jnp.minimum(first + i + 1, max_pages - 1)]
         k_SK = k_ref[page]
         v_SK = v_ref[page]
-        dims = (((1,), (1,)), ((), ()))  # q @ k.T, float32 accumulation (what pl.dot did)
+        dims = (((1,), (1,)), ((), ()))  # q @ k.T, float32 accumulation
         s_MS = jax.lax.dot_general(q_MK, k_SK, dims, preferred_element_type=jnp.float32) * scale
         kv_pos_S = (first + i) * page_size + jnp.arange(page_size, dtype=jnp.int32)
         mask_MS = (kv_pos_S[None, :] <= row_pos_M[:, None]) & (kv_pos_S[None, :] < kv_len)

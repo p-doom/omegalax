@@ -20,7 +20,7 @@ from omegalax.rl.trainer import TrainConfig, Trainer
 from omegalax.rl.weights import WeightSync, engine_replica, load_causal_lm, sub_mesh
 from tests.real_weights import requires_real_weights
 
-# TOLERANCES.md (1): engine vs trainer forward, fixed before any engine optimization.
+# TOLERANCES.md (1): engine vs trainer forward.
 LOGP_MEAN, LOGP_P99, LOGP_P999 = 0.03, 0.30, 0.70
 PROMPT = "Solve: what is the sum of the first 50 odd numbers? Think step by step."
 
@@ -62,8 +62,7 @@ class RLOracleTest(absltest.TestCase):
     """Trainer on an FSDP mesh of the first ``TRAINER`` devices, one engine of ``ENGINE_TP`` devices after them."""
 
     MODEL_ID, TRAINER, ENGINE_TP = "Qwen/Qwen3.5-0.8B", 2, 1
-    # The smallest lr (of 1e-5, 2e-5, 5e-5, 1e-4) at which a stale engine fails O2 with margin and the stepped
-    # policy keeps half its uncertain tokens (test_2); at 5e-5 and 1e-4 two steps collapse it (0.8B and 9B, H100).
+    # Large enough that a stale engine fails O2, small enough that two steps keep the policy uncertain.
     LR = 1e-5
 
     @classmethod
@@ -196,9 +195,7 @@ class RLOracleTest(absltest.TestCase):
             print(f"host_optimizer={host}: step {m['train/seconds']:.2f} s, grad norm {m['train/grad_norm']:.6f}")
             states.append(jax.device_get((trainer.params, trainer.opt_state)))
             del trainer
-        # One step from identical params sees identical gradients, so params and Adam moments may differ
-        # only by CPU vs GPU float32 rounding. A second step would compare gradients of last-bit-different
-        # params, which the bfloat16 forward amplifies into ~1 % gradient noise.
+        # One step from identical params: params and Adam moments differ only by CPU vs GPU rounding.
         lr = self.trainer.cfg.lr
         diff = max(float(np.max(np.abs(a - b))) for a, b in zip(jax.tree.leaves(states[0][0]), jax.tree.leaves(states[1][0])))
         print(f"device vs host optimizer after one step: max |dp| {diff:.2e} ({diff / lr:.1e} lr)")
@@ -235,7 +232,6 @@ class RLOracleTest(absltest.TestCase):
 
         reference = grads(alone)
         self.assertLess(max_rel_err(grads(packed), reference), 1e-4)
-        # A leak (each row one segment, pads included) moves gradients by ~0.1-1: the check sees it.
         leaky = []
         for mb in packed:
             seg = np.zeros_like(mb["segment_ids"])

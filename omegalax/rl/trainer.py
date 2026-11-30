@@ -264,8 +264,7 @@ class Trainer:
             for k in ("tokens", "segment_ids", "mask", "behavior_logp", "fresh", "advantage")
         })
         with jax.set_mesh(self.mesh):
-            # The first trace of the model extends JAX's trace context, which keys every jit
-            # cache; trace once before compiling anything, or the first step recompiles.
+            # The first trace extends JAX's trace context, which keys every jit cache.
             self._accumulate.trace(self.params, self.params, masked, np.float32(0.0))
             acc, _ = self._accumulate(self.params, self._zeros(self.params), masked, np.float32(0.0))
         with jax.set_mesh(self._opt_mesh):

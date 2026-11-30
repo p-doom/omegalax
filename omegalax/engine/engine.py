@@ -407,8 +407,7 @@ class Engine:
                         cast = lambda x, d=d, axis=axis, order=order: _reorder(x.astype(d), axis, order)
                     to_inference = jax.jit(cast).lower(a).compile()
                     # A push writes the cast leaf into the old one's buffer (donated), in place.
-                    # keep_unused: jit prunes the unused `old`, which would then be neither donated
-                    # nor aliased, and every push would allocate a second copy of the weights.
+                    # keep_unused: jit would prune the unused donated arg.
                     write = jax.jit(
                         lambda old, x, cast=cast: cast(x), donate_argnums=0, keep_unused=True
                     )
@@ -416,9 +415,7 @@ class Engine:
                 self._to_inference.append(executables[sig][0])
                 self._write.append(executables[sig][1])
         # Score runs the trainer forward, which needs the trainer's channel order back.
-        # The closure must not capture self: the cycle would keep a dropped Engine, and the state it
-        # holds, alive until the cyclic GC runs (fit_num_pages' throwaway Engines then pinned a
-        # second copy of the state through warmup and OOMed a fitted pool).
+        # The closure must not capture self: a dropped Engine frees its state without the cyclic GC.
         reordered = self._reordered = [i for i, (_, _, order) in enumerate(layout) if order is not None]
         self._to_trainer_order = jax.jit(
             lambda leaves: [
@@ -440,8 +437,7 @@ class Engine:
         self._carry_shape = (num_slots, 3)
         self._pools = None
         bind = lambda fn: lambda *args, **kwargs: fn(graphdef, *args, **kwargs)
-        # XLA's dot merger would concatenate the weights of sibling projections (DeltaNet's four
-        # in_proj) on every call, a full extra weight copy per decode step.
+        # No dot merger: it concatenates sibling projections' weights on every call.
         no_merge = {"xla_gpu_dot_merger_threshold_mb": 0}
         self._decode_jit = jax.jit(
             bind(steps.decode),
@@ -525,8 +521,7 @@ class Engine:
         )()
         self._pools = [tuple(zeros(*spec) for spec in specs) for specs in self._pool_specs]
         self._carry = zeros(self._carry_shape, jnp.int32, P())
-        # Ahead-of-time executables: a jitted call would recompile whenever JAX's jit cache key
-        # changes, as it does on each thread's first tokamax op (jax.make_user_context).
+        # Ahead-of-time executables: each thread's first tokamax op changes JAX's jit cache key.
         self._decode, self._extend, seconds = {}, {}, {}
         for B in self.cfg.decode_buckets:
             t = time.perf_counter()

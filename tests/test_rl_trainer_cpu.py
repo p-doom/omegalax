@@ -142,7 +142,7 @@ class GradientSumTest(absltest.TestCase):
 
 class PackingTest(absltest.TestCase):
     def test_packed_rows_match_one_sample_per_row(self):
-        # float32 activations: bfloat16 reduction-order noise would be ~1 %, a leak is ~10 %.
+        # float32 activations: bfloat16 reduction-order noise would blur a leak.
         cfg = dataclasses.replace(text_api.resolve_config("qwen3.5-smoke-dense"), dtype=jnp.float32)
         with jax.set_mesh(sub_mesh(jax.devices()[:1], 1, 1, 1)):
             model, cfg = text_api.init_model(cfg, jax.random.key(0), tp_size=1, fsdp_size=1, dp_size=1)
