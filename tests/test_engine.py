@@ -636,6 +636,27 @@ class PoolSizingTest(absltest.TestCase):
         engine.stop()
 
 
+class EngineLifetimeTest(absltest.TestCase):
+    """A dropped Engine is freed by reference counting alone, so the state it holds goes with it
+    (fit_num_pages' throwaway Engines must not pin the model's state through a later warmup)."""
+
+    def test_freed_without_the_cyclic_gc(self):
+        import gc
+        import weakref
+
+        engine = Engine(_smoke_model(), EngineConfig(
+            num_pages=8, max_context=256, decode_steps=8, decode_buckets=(4,), extend_buckets=(256,),
+            eos_token_ids=(0,), pad_id=1, max_group=4, max_sessions=4,
+        ))
+        ref = weakref.ref(engine)
+        gc.disable()
+        try:
+            del engine
+            self.assertIsNone(ref())
+        finally:
+            gc.enable()
+
+
 class InPlacePushTest(absltest.TestCase):
     """A push writes every leaf into its live buffer (donated), bitwise the cast of the pushed
     params, and no decode call is dispatched while it runs: all leaves change version between
