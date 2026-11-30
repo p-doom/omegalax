@@ -271,7 +271,8 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
             "groups/untrained": len(launched),
             "staleness/mean": float(lags.mean()),
             "staleness/max": int(lags.max()),
-            # Groups of this batch by the lag of their oldest token: [lag 0, lag 1, ...].
+            # Trained tokens and this batch's groups (by their oldest token) by lag: [lag 0, lag 1, ...].
+            "staleness/tokens": np.bincount(lags).tolist(),
             "staleness/groups": np.bincount(group_lags).tolist(),
             "groups/zero_variance": int(np.sum(rewards.std(axis=1) == 0)),
             "groups/dropped_error": dropped,
