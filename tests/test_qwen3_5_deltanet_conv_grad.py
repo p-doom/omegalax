@@ -25,6 +25,8 @@ class ConvWeightGradTest(absltest.TestCase):
         with jax.set_mesh(mesh):
             xs = jax.device_put(x, NamedSharding(mesh, P("fsdp", None, None)))
             ws = jax.device_put(w, NamedSharding(mesh, P(None, None)))
+            seg = jax.device_put(np.ones((4, 256), np.int32), NamedSharding(mesh, P("fsdp", None)))
+            conv = lambda x, w: _causal_depthwise_conv1d(x, w, seg)  # one segment per row
 
             def grads(conv):
                 return jax.grad(lambda w: jnp.sum(conv(xs, w).astype(jnp.float32) * r))(ws)
@@ -34,9 +36,9 @@ class ConvWeightGradTest(absltest.TestCase):
                 pad = jnp.pad(x, ((0, 0), (0, 0), (3, 0)))
                 return sum(w[None, :, k : k + 1] * pad[:, :, k : k + x.shape[2]] for k in range(4))
 
-            dw = grads(_causal_depthwise_conv1d)
+            dw = grads(conv)
             dw_bf16 = grads(autodiff_conv)
-            np.testing.assert_array_equal(_causal_depthwise_conv1d(xs, ws), autodiff_conv(xs, ws))
+            np.testing.assert_array_equal(conv(xs, ws), autodiff_conv(xs, ws))
         x64, r64 = np.asarray(x, np.float64), np.asarray(r, np.float64)
         pad = np.pad(x64, ((0, 0), (0, 0), (3, 0)))
         ref = np.stack([np.einsum("bct,bct->c", r64, pad[:, :, k : k + 256]) for k in range(4)], axis=1)

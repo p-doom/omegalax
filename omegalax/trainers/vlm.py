@@ -140,10 +140,7 @@ def _make_checkpoint_manager(
     """
     save_dir = Path(save_dir).expanduser().resolve()
     handler_registry = ocp.handlers.DefaultCheckpointHandlerRegistry()
-    handler_registry.add("train_state", ocp.args.PyTreeSave, ocp.handlers.PyTreeCheckpointHandler)
-    handler_registry.add(
-        "train_state", ocp.args.PyTreeRestore, ocp.handlers.PyTreeCheckpointHandler
-    )
+    checkpoint_utils.register_train_state_handler(handler_registry)
     checkpoint_utils.register_grain_iterator_handler(handler_registry)
     preservation_policy = None
     if keep_period:

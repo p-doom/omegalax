@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 
 import jax
 import jax.numpy as jnp
@@ -18,9 +19,7 @@ from omegalax.models.sharding_runtime import (
     shard_batch_dict as runtime_shard_batch_dict,
 )
 from omegalax.models.qwen3 import registry as qwen3_registry
-from omegalax.models.qwen3.cache import Cache, init_cache
 from omegalax.models.qwen3.model import Qwen3
-from omegalax.models.qwen3.utils import count_right_pads
 from omegalax.models.qwen3_5 import Qwen3_5TextConfig
 from omegalax.models.qwen3_5.config import (
     is_supported_qwen3_5_model_id,
@@ -107,6 +106,30 @@ def init_model(
     return init_model_sharded(model_class(cfg), cfg, rng, mesh, axis_rules_for_mesh(mesh)), cfg
 
 
+def load_pretrained(
+    model_id_or_path: str,
+    *,
+    tp_size: int | None = None,
+    fsdp_size: int | None = None,
+    dp_size: int | None = None,
+) -> tuple[nnx.Module, TextConfig]:
+    """Load a text-only model (Qwen3, or the text model of a Qwen3.5 checkpoint) from HuggingFace
+    safetensors: a local directory or a Hub id. Without sizes, the active mesh is used."""
+    from huggingface_hub import snapshot_download
+
+    from omegalax.models.qwen3.loader import create_qwen3_from_safetensors
+    from omegalax.models.qwen3_5 import create_qwen3_5_causal_lm_from_safetensors
+
+    path = model_id_or_path if os.path.isdir(model_id_or_path) else snapshot_download(model_id_or_path)
+    cfg = resolve_config(path)
+    mesh = ensure_mesh(tp_size=tp_size, fsdp_size=fsdp_size, dp_size=dp_size)
+    if isinstance(cfg, Qwen3_5TextConfig):
+        with jax.set_mesh(mesh):
+            return create_qwen3_5_causal_lm_from_safetensors(path)
+    with jax.set_mesh(mesh):
+        return create_qwen3_from_safetensors(path), align_config_to_mesh(cfg, mesh)
+
+
 def model_class(cfg: TextConfig) -> type[nnx.Module]:
     if isinstance(cfg, qwen3_registry.Qwen3Config):
         return Qwen3
@@ -123,32 +146,3 @@ def forward(model: nnx.Module, token_ids_BT: jax.Array, pad_id: int, cfg: TextCo
         return model(token_ids_BT, segment_ids_BT, None, jnp.array(0, dtype=jnp.int32))
 
     raise ValueError(f"Unsupported text model type: {type(model)}")
-
-
-def decode(model: nnx.Module, cache: Cache, token_ids_BT: jax.Array, pad_id: int, cfg: TextConfig):
-    """Decode step for autoregressive generation (Qwen3 only)."""
-    if not isinstance(model, Qwen3):
-        raise NotImplementedError("decode is only implemented for Qwen3 text models.")
-
-    segment_ids_BT = 1 * (token_ids_BT != pad_id)
-    num_right_pads = count_right_pads(token_ids_BT, pad_id)
-    hidden_BTD, aux_loss = model(
-        token_ids_BT, segment_ids_BT, cache, jnp.array(num_right_pads, dtype=jnp.int32)
-    )
-    logits_BTV = model.lm_head(hidden_BTD, out_sharding=model.logits_shd)
-
-    target_ind = token_ids_BT.shape[-1] - num_right_pads - 1
-    return logits_BTV[:, target_ind], cache, aux_loss
-
-
-def make_cache(
-    cfg: TextConfig,
-    batch_size: int,
-    token_len: int,
-    generate_steps: int,
-    dtype: jnp.dtype = jnp.bfloat16,
-):
-    """Create KV cache for generation; only supported for Qwen3."""
-    if not isinstance(cfg, qwen3_registry.Qwen3Config):
-        raise NotImplementedError("Cache is only available for Qwen3 text models.")
-    return init_cache(cfg, batch_size, token_len, generate_steps, dtype)

@@ -102,10 +102,7 @@ def _make_checkpoint_manager(save_dir: Path, save_interval: int | None) -> ocp.C
     """Orbax requires an absolute checkpoint path."""
     save_dir = Path(save_dir).expanduser().resolve()
     handler_registry = ocp.handlers.DefaultCheckpointHandlerRegistry()
-    handler_registry.add("train_state", ocp.args.PyTreeSave, ocp.handlers.PyTreeCheckpointHandler)
-    handler_registry.add(
-        "train_state", ocp.args.PyTreeRestore, ocp.handlers.PyTreeCheckpointHandler
-    )
+    checkpoint_utils.register_train_state_handler(handler_registry)
     checkpoint_utils.register_grain_iterator_handler(handler_registry)
     options = ocp.CheckpointManagerOptions(
         save_interval_steps=save_interval,
@@ -146,7 +143,7 @@ def make_sft_train_step(cfg, pad_id: int = 0):
 
         def loss_fn(model):
             hidden_BTD, aux_loss = text_api.forward(model, token_ids_BT, pad_id, cfg)
-            lm_weight = model.lm_head.kernel[...]
+            lm_weight = model.output_weight()
             loss = (
                 chunked_cross_entropy_loss(
                     hidden_BTD,
@@ -184,7 +181,7 @@ def make_sft_eval_step(cfg, pad_id: int = 0):
         loss_mask_BT = batch["loss_mask_BT"]
 
         hidden_BTD, aux_loss = text_api.forward(model, token_ids_BT, pad_id, cfg)
-        lm_weight = model.lm_head.kernel[...]
+        lm_weight = model.output_weight()
         loss = (
             chunked_cross_entropy_loss(
                 hidden_BTD,

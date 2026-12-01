@@ -14,6 +14,7 @@ from jax._src.cudnn.fused_attention_stablehlo import (
     dot_product_attention as _cudnn_dot_product_attention,
 )
 
+from omegalax.models.linear import Linear
 from omegalax.models.shard_config import ShardConfig
 from .config import Qwen3VLVisionConfig
 
@@ -189,7 +190,7 @@ class VisionPatchEmbed(nnx.Module):
     def __init__(self, cfg: Qwen3VLVisionConfig, hidden_shd: P, *, rngs: nnx.Rngs):
         in_features = cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size**2
         init = nnx.initializers.lecun_normal()
-        self.proj = nnx.Linear(
+        self.proj = Linear(
             in_features,
             cfg.hidden_size,
             use_bias=True,
@@ -210,7 +211,7 @@ class VisionPatchEmbed(nnx.Module):
 class VisionMLP(nnx.Module):
     def __init__(self, config: Qwen3VLVisionConfig, hidden_shd: P, ff_shd: P, *, rngs: nnx.Rngs):
         init = nnx.initializers.lecun_normal()
-        self.fc1 = nnx.Linear(
+        self.fc1 = Linear(
             config.hidden_size,
             config.intermediate_size,
             use_bias=True,
@@ -219,7 +220,7 @@ class VisionMLP(nnx.Module):
             param_dtype=config.param_dtype,
             kernel_init=wp(init, (None, "hidden")),
         )
-        self.fc2 = nnx.Linear(
+        self.fc2 = Linear(
             config.intermediate_size,
             config.hidden_size,
             use_bias=True,
@@ -270,7 +271,7 @@ class VisionAttention(nnx.Module):
         self.scale = self.head_dim**-0.5
         init = nnx.initializers.lecun_normal()
         qkv_init = wp(init, (None, "hidden"))
-        self.qkv = nnx.Linear(
+        self.qkv = Linear(
             config.hidden_size,
             config.hidden_size * 3,
             use_bias=True,
@@ -279,7 +280,7 @@ class VisionAttention(nnx.Module):
             param_dtype=config.param_dtype,
             kernel_init=qkv_init,
         )
-        self.proj = nnx.Linear(
+        self.proj = Linear(
             config.hidden_size,
             config.hidden_size,
             use_bias=True,
@@ -374,7 +375,7 @@ class VisionPatchMerger(nnx.Module):
         norm_dim = hidden_size if use_postshuffle_norm else cfg.hidden_size
         self.norm = LayerNorm(norm_dim, eps=1e-6, rngs=rngs)
         init = nnx.initializers.lecun_normal()
-        self.fc1 = nnx.Linear(
+        self.fc1 = Linear(
             hidden_size,
             hidden_size,
             use_bias=True,
@@ -383,7 +384,7 @@ class VisionPatchMerger(nnx.Module):
             param_dtype=cfg.param_dtype,
             kernel_init=wp(init, (None, None)),
         )
-        self.fc2 = nnx.Linear(
+        self.fc2 = Linear(
             hidden_size,
             cfg.out_hidden_size,
             use_bias=True,

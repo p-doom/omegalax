@@ -10,6 +10,7 @@ import numpy as np
 from flax import nnx
 from jax.sharding import PartitionSpec, reshard
 
+from omegalax.models.linear import Linear
 from omegalax.attention import segment_causal_attention
 
 from .config import Qwen3VLConfig
@@ -190,7 +191,7 @@ class TextMLP(nnx.Module):
         self.shd_cfg = cfg.shd_cfg
         init_fn = nnx.initializers.lecun_normal()
         col_parallel = partial(
-            nnx.Linear,
+            Linear,
             use_bias=False,
             rngs=rngs,
             dtype=cfg.dtype,
@@ -198,7 +199,7 @@ class TextMLP(nnx.Module):
             kernel_init=wp(init_fn, ("embed", "mlp")),
         )
         row_parallel = partial(
-            nnx.Linear,
+            Linear,
             use_bias=False,
             rngs=rngs,
             dtype=cfg.dtype,
@@ -237,7 +238,7 @@ class TextMoEFeedForward(nnx.Module):
             sharding=(None, "mlp", "embed"),
         )
         # Router math is fp32 for stable expert selection
-        self.router = nnx.Linear(
+        self.router = Linear(
             D,
             E,
             use_bias=False,
@@ -312,7 +313,7 @@ class TextAttention(nnx.Module):
         init_fn = nnx.initializers.lecun_normal()
         qkv_init = wp(init_fn, ("embed", "heads"))
         o_init = wp(init_fn, ("heads", "embed"))
-        self.q_proj = nnx.Linear(
+        self.q_proj = Linear(
             cfg.emb_dim,
             cfg.num_heads * cfg.head_dim,
             use_bias=False,
@@ -321,7 +322,7 @@ class TextAttention(nnx.Module):
             param_dtype=cfg.param_dtype,
             kernel_init=qkv_init,
         )
-        self.k_proj = nnx.Linear(
+        self.k_proj = Linear(
             cfg.emb_dim,
             cfg.num_kv_heads * cfg.head_dim,
             use_bias=False,
@@ -330,7 +331,7 @@ class TextAttention(nnx.Module):
             param_dtype=cfg.param_dtype,
             kernel_init=qkv_init,
         )
-        self.v_proj = nnx.Linear(
+        self.v_proj = Linear(
             cfg.emb_dim,
             cfg.num_kv_heads * cfg.head_dim,
             use_bias=False,
@@ -339,7 +340,7 @@ class TextAttention(nnx.Module):
             param_dtype=cfg.param_dtype,
             kernel_init=qkv_init,
         )
-        self.o_proj = nnx.Linear(
+        self.o_proj = Linear(
             cfg.num_heads * cfg.head_dim,
             cfg.emb_dim,
             use_bias=False,
