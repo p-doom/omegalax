@@ -15,7 +15,7 @@ from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 
 from omegalax.engine import Engine, EngineConfig, Request
-from omegalax.rl.rollout import RolloutConfig, Sample, rollout_group
+from omegalax.rl.rollout import RolloutConfig, Sample, StatelessEnv, rollout_group
 from omegalax.rl.trainer import TrainConfig, Trainer
 from omegalax.text import api as text_api
 from omegalax.rl.weights import WeightSync, engine_replica, sub_mesh
@@ -26,7 +26,7 @@ LOGP_MEAN, LOGP_P99, LOGP_P999 = 0.03, 0.30, 0.70
 PROMPT = "Solve: what is the sum of the first 50 odd numbers? Think step by step."
 
 
-class _ToolTurns:
+class _ToolTurns(StatelessEnv):
     """PROMPT, then two tool-style observations rendered like a tool environment's (from the policy's
     ``<|im_end|>`` to the next assistant turn); reward 0."""
 

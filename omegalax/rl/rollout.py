@@ -3,29 +3,55 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
-from typing import Any, Protocol
+from typing import Any, AsyncContextManager, Protocol
 
 import numpy as np
 
 from omegalax.engine import Engine, Request
 
 
+class Episode(Protocol):
+    async def step(self, turn: list[int], turn_index: int) -> list[int] | None:
+        """Tokens to append after a policy turn that ended in EOS, or None to end the episode."""
+
+    async def reward(self, sample: "Sample") -> float:
+        """Raises when the reward cannot be computed; the sample is then missing, not zero."""
+
+
 class Env(Protocol):
     def prompt(self, task: dict) -> list[int]:
         """Prompt tokens, ending where the policy's first turn starts."""
 
-    async def step(self, task: dict, turn: list[int], turn_index: int) -> list[int] | None:
-        """Tokens to append after a policy turn that ended in EOS, or None to end the episode."""
-
-    async def reward(self, task: dict, sample: "Sample") -> float:
-        """Raises when the reward cannot be computed; the sample is then missing, not zero."""
+    def episode(self, task: dict) -> AsyncContextManager[Episode]:
+        """One trajectory's state (e.g. a sandboxed workspace), released when the trajectory ends."""
 
     def stats(self) -> dict[str, float]:
         """Environment metrics since the previous call."""
 
     def close(self) -> None:
         """Releases the environment's resources (grading or tool processes)."""
+
+
+class StatelessEnv:
+    """An env whose trajectories share no state beyond the task: ``step(task, ...)`` and
+    ``reward(task, ...)`` serve every episode."""
+
+    def episode(self, task: dict) -> AsyncContextManager[Episode]:
+        return contextlib.nullcontext(_TaskEpisode(self, task))
+
+
+@dataclasses.dataclass(frozen=True)
+class _TaskEpisode:
+    env: Any
+    task: dict
+
+    async def step(self, turn: list[int], turn_index: int) -> list[int] | None:
+        return await self.env.step(self.task, turn, turn_index)
+
+    async def reward(self, sample: "Sample") -> float:
+        return await self.env.reward(self.task, sample)
 
 
 @dataclasses.dataclass
@@ -90,24 +116,25 @@ def _completion(future):
 async def _trajectory(engine, env, task, sample: Sample, future, key, cfg: RolloutConfig) -> None:
     c = await _completion(future)
     try:
-        while True:
-            sample.append(c.tokens, c.logprobs, c.weight_versions)
-            sample.turns += 1
-            if c.finish_reason == "length":
-                sample.status = "length"
-                break
-            obs = await env.step(task, c.tokens, sample.turns - 1)
-            if obs is None:
-                sample.status = "stop"
-                break
-            budget = cfg.max_response - (len(sample.tokens) - sample.prompt_len) - len(obs)
-            if budget < 1:
-                sample.status = "length"
-                break
-            sample.append(obs, None, None)
-            req = Request(obs, key[None], [budget], [cfg.temperature], session=c.session)
-            c = await _completion(engine.generate(req)[0])
-        sample.reward = float(await env.reward(task, sample))
+        async with env.episode(task) as episode:
+            while True:
+                sample.append(c.tokens, c.logprobs, c.weight_versions)
+                sample.turns += 1
+                if c.finish_reason == "length":
+                    sample.status = "length"
+                    break
+                obs = await episode.step(c.tokens, sample.turns - 1)
+                if obs is None:
+                    sample.status = "stop"
+                    break
+                budget = cfg.max_response - (len(sample.tokens) - sample.prompt_len) - len(obs)
+                if budget < 1:
+                    sample.status = "length"
+                    break
+                sample.append(obs, None, None)
+                req = Request(obs, key[None], [budget], [cfg.temperature], session=c.session)
+                c = await _completion(engine.generate(req)[0])
+            sample.reward = float(await episode.reward(sample))
     except Exception as exc:  # noqa: BLE001 - env and reward failures make the sample missing
         sample.status, sample.reward, sample.error = "error", None, f"{type(exc).__name__}: {exc}"
     # Not in a finally: a cancelled trajectory may still be generating, and only shutdown cancels.

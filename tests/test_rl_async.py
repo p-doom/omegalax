@@ -19,7 +19,7 @@ from transformers import AutoTokenizer
 
 from omegalax.engine import Engine, EngineConfig
 from omegalax.rl import loop
-from omegalax.rl.rollout import RolloutConfig
+from omegalax.rl.rollout import RolloutConfig, StatelessEnv
 from omegalax.rl.trainer import TrainConfig, Trainer
 from omegalax.text import api as text_api
 from omegalax.rl.weights import WeightSync, engine_replica, sub_mesh
@@ -29,7 +29,7 @@ LOGP_MEAN, LOGP_P99 = 0.03, 0.30
 MAX_STALENESS = 3
 
 
-class ParityEnv:
+class ParityEnv(StatelessEnv):
     """Reward 1 iff the sum of the token ids is even: random, so groups almost always have variance.
     (The last token is not: EOS and pad are even, so groups of finished answers had no variance.)"""
 
