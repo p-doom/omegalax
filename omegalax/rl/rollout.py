@@ -12,17 +12,37 @@ import numpy as np
 from omegalax.engine import Engine, Request
 
 
-class Episode(Protocol):
-    async def step(self, turn: list[int], turn_index: int) -> list[int] | None:
-        """Tokens to append after a policy turn that ended in EOS, or None to end the episode."""
+ToolCall = tuple[str, dict[str, Any]]
 
-    async def reward(self, sample: "Sample") -> float:
-        """Raises when the reward cannot be computed; the sample is then missing, not zero."""
+
+class Renderer(Protocol):
+    """A model family's chat format in token ids; envs only see messages, tool calls and strings."""
+
+    def prompt(self, messages: list[dict], tools: list[dict]) -> list[int]:
+        """Prompt tokens, ending where the policy's first turn starts."""
+
+    def tool_calls(self, turn: list[int]) -> list[ToolCall]:
+        """The (name, arguments) tool calls of a policy turn that ended in EOS."""
+
+    def observation(self, results: list[str]) -> list[int]:
+        """Tool results as the tokens from the policy's EOS to the start of its next turn."""
+
+    def text(self, tokens: list[int]) -> str:
+        """Decoded text without special tokens."""
+
+
+class Episode(Protocol):
+    async def step(self, calls: list[ToolCall], turn_index: int) -> list[str] | None:
+        """Results of the tool calls of a policy turn that ended in EOS, or None to end the episode."""
+
+    async def reward(self, sample: "Sample", response: str) -> float:
+        """``response``: the decoded text after the prompt. Raises when the reward cannot be computed;
+        the sample is then missing, not zero."""
 
 
 class Env(Protocol):
-    def prompt(self, task: dict) -> list[int]:
-        """Prompt tokens, ending where the policy's first turn starts."""
+    def prompt(self, task: dict) -> tuple[list[dict], list[dict]]:
+        """The task's prompt messages and tool specs."""
 
     def episode(self, task: dict) -> AsyncContextManager[Episode]:
         """One trajectory's state (e.g. a sandboxed workspace), released when the trajectory ends."""
@@ -47,11 +67,11 @@ class _TaskEpisode:
     env: Any
     task: dict
 
-    async def step(self, turn: list[int], turn_index: int) -> list[int] | None:
-        return await self.env.step(self.task, turn, turn_index)
+    async def step(self, calls: list[ToolCall], turn_index: int) -> list[str] | None:
+        return await self.env.step(self.task, calls, turn_index)
 
-    async def reward(self, sample: "Sample") -> float:
-        return await self.env.reward(self.task, sample)
+    async def reward(self, sample: "Sample", response: str) -> float:
+        return await self.env.reward(self.task, sample, response)
 
 
 @dataclasses.dataclass
@@ -90,19 +110,19 @@ class RolloutConfig:
 
 
 async def rollout_group(
-    engine: Engine, env: Env, task: dict, group: int, cfg: RolloutConfig, rng: np.random.Generator
+    engine: Engine, env: Env, renderer: Renderer, task: dict, group: int, cfg: RolloutConfig, rng: np.random.Generator
 ) -> list[Sample]:
     """Samples ``cfg.group_size`` trajectories of ``task`` sharing the prompt's KV pages.
 
     ``cfg.max_response`` bounds every token after the prompt, generated or observed.
     """
-    prompt = env.prompt(task)
+    prompt = renderer.prompt(*env.prompt(task))
     n = cfg.group_size
     keys = rng.integers(0, 2**32, size=(n, 2), dtype=np.uint32)
     futures = engine.generate(Request(prompt, keys, [cfg.max_response] * n, [cfg.temperature] * n))
     samples = [Sample(group, list(prompt), len(prompt), [0] * len(prompt), [0.0] * len(prompt), [-1] * len(prompt)) for _ in range(n)]
     await asyncio.gather(
-        *(_trajectory(engine, env, task, s, f, k, cfg) for s, f, k in zip(samples, futures, keys))
+        *(_trajectory(engine, env, renderer, task, s, f, k, cfg) for s, f, k in zip(samples, futures, keys))
     )
     return samples
 
@@ -113,7 +133,7 @@ def _completion(future):
     return asyncio.shield(asyncio.wrap_future(future))
 
 
-async def _trajectory(engine, env, task, sample: Sample, future, key, cfg: RolloutConfig) -> None:
+async def _trajectory(engine, env, renderer, task, sample: Sample, future, key, cfg: RolloutConfig) -> None:
     c = await _completion(future)
     try:
         async with env.episode(task) as episode:
@@ -123,10 +143,11 @@ async def _trajectory(engine, env, task, sample: Sample, future, key, cfg: Rollo
                 if c.finish_reason == "length":
                     sample.status = "length"
                     break
-                obs = await episode.step(c.tokens, sample.turns - 1)
-                if obs is None:
+                results = await episode.step(renderer.tool_calls(c.tokens), sample.turns - 1)
+                if results is None:
                     sample.status = "stop"
                     break
+                obs = renderer.observation(results)
                 budget = cfg.max_response - (len(sample.tokens) - sample.prompt_len) - len(obs)
                 if budget < 1:
                     sample.status = "length"
@@ -134,7 +155,7 @@ async def _trajectory(engine, env, task, sample: Sample, future, key, cfg: Rollo
                 sample.append(obs, None, None)
                 req = Request(obs, key[None], [budget], [cfg.temperature], session=c.session)
                 c = await _completion(engine.generate(req)[0])
-            sample.reward = float(await episode.reward(sample))
+            sample.reward = float(await episode.reward(sample, renderer.text(sample.tokens[sample.prompt_len :])))
     except Exception as exc:  # noqa: BLE001 - env and reward failures make the sample missing
         sample.status, sample.reward, sample.error = "error", None, f"{type(exc).__name__}: {exc}"
     # Not in a finally: a cancelled trajectory may still be generating, and only shutdown cancels.

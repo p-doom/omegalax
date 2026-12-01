@@ -51,7 +51,7 @@ class _World:
     def stats(self):
         return {}
 
-    async def rollout_group(self, engine, env, task, group, cfg, rng):
+    async def rollout_group(self, engine, env, renderer, task, group, cfg, rng):
         first = self.engine_version
         if group >= 0:
             self.started[group] = first
@@ -78,7 +78,7 @@ def _run(tasks, steps, G, R, max_staleness, step_s=0.005, timeout=60.0, max_untr
     original = loop.rollout_group
     loop.rollout_group = world.rollout_group
     try:
-        asyncio.run(asyncio.wait_for(loop.run(world, world.engines, world, world, tasks, [{"delay": 0.0}], cfg,
+        asyncio.run(asyncio.wait_for(loop.run(world, world.engines, world, world, world, tasks, [{"delay": 0.0}], cfg,
                                               metrics.append, None, None, None, loop.FRESH), timeout))
     finally:
         loop.rollout_group = original

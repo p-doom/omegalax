@@ -29,24 +29,42 @@ LOGP_MEAN, LOGP_P99 = 0.03, 0.30
 MAX_STALENESS = 3
 
 
+class _Renderer:
+    """The tokenizer's chat template (its default thinking switch); tool results as hand-made tool-response turns."""
+
+    def __init__(self, tok):
+        self.tok = tok
+
+    def prompt(self, messages, tools):
+        text = self.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        return self.tok(text, add_special_tokens=False)["input_ids"]
+
+    def tool_calls(self, turn):
+        return []
+
+    def observation(self, results):
+        text = "".join(f"\n<|im_start|>user\n<tool_response>\n{r}</tool_response><|im_end|>\n<|im_start|>assistant\n"
+                       for r in results)
+        return self.tok(text, add_special_tokens=False)["input_ids"]
+
+    def text(self, tokens):
+        return self.tok.decode(tokens, skip_special_tokens=True)
+
+
 class ParityEnv(StatelessEnv):
     """Reward 1 iff the sum of the token ids is even: random, so groups almost always have variance.
     (The last token is not: EOS and pad are even, so groups of finished answers had no variance.)"""
 
-    def __init__(self, tokenizer):
-        self.tok = tokenizer
-
     def prompt(self, task):
-        text = self.tok.apply_chat_template(task["prompt"], tokenize=False, add_generation_prompt=True)
-        return self.tok(text, add_special_tokens=False)["input_ids"]
+        return task["prompt"], []
 
-    async def step(self, task, turn, turn_index):
+    async def step(self, task, calls, turn_index):
         return None
 
     def stats(self):
         return {}
 
-    async def reward(self, task, sample):
+    async def reward(self, task, sample, response):
         return float(sum(sample.tokens) % 2 == 0)
 
 
@@ -99,7 +117,7 @@ class AsyncInvariantsTest(absltest.TestCase):
                                    dump_every=1000, save_every=0, ckpt_every=0)
         metrics = []
         try:
-            asyncio.run(loop.run(trainer, [engine], sync, ParityEnv(tok), tasks, [{"prompt": [{"role": "user", "content": p}]} for p in prompts], cfg_loop, metrics.append, None, None, None, loop.FRESH))
+            asyncio.run(loop.run(trainer, [engine], sync, ParityEnv(), _Renderer(tok), tasks, [{"prompt": [{"role": "user", "content": p}]} for p in prompts], cfg_loop, metrics.append, None, None, None, loop.FRESH))
         finally:
             engine.stop()
 

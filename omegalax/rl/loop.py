@@ -12,7 +12,7 @@ from typing import Iterator
 
 import numpy as np
 
-from omegalax.rl.rollout import Env, RolloutConfig, group_advantages, rollout_group, summarize
+from omegalax.rl.rollout import Env, Renderer, RolloutConfig, group_advantages, rollout_group, summarize
 from omegalax.rl.trainer import Trainer
 from omegalax.rl.weights import WeightSync
 
@@ -68,7 +68,7 @@ def jsonl_tasks(path: str, seed: int) -> Iterator[dict]:
             yield rows[i]
 
 
-async def evaluate(engines, env: Env, tasks: list[dict], cfg: RolloutConfig, samples_per_task: int,
+async def evaluate(engines, env: Env, renderer: Renderer, tasks: list[dict], cfg: RolloutConfig, samples_per_task: int,
                    slots: list[asyncio.Semaphore], rng) -> dict:
     """``samples_per_task`` samples per task (one group), concurrent with training: task ``i`` runs on
     engine ``i % len(engines)`` under a permit of that engine's ``slots[i % len(engines)]``. Reports
@@ -77,7 +77,7 @@ async def evaluate(engines, env: Env, tasks: list[dict], cfg: RolloutConfig, sam
 
     async def one(i, task):
         async with slots[i % len(engines)]:
-            return await rollout_group(engines[i % len(engines)], env, task, -1, group, rng)
+            return await rollout_group(engines[i % len(engines)], env, renderer, task, -1, group, rng)
 
     t0 = time.perf_counter()
     groups = await asyncio.gather(*(one(i, t) for i, t in enumerate(tasks)))
@@ -104,7 +104,7 @@ def _engine_totals(engines) -> np.ndarray:
     return np.asarray([sum(e.stats[k] for e in engines) for k in keys], np.float64)
 
 
-async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iterator[dict],
+async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, renderer: Renderer, tasks: Iterator[dict],
               eval_tasks: list[dict], cfg: LoopConfig, log, dump, save, checkpoint, start: dict):
     """Trains from ``trainer.version`` to ``cfg.num_steps``; ``log`` receives each step's metrics and
     each evaluation (started before the first step and after every ``eval_every`` steps), ``dump`` the
@@ -125,7 +125,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
         # Env and reward failures are recorded per sample; anything raised here is fatal and is
         # re-raised by the consumer.
         try:
-            result = await rollout_group(engines[e], env, task, gid, cfg.rollout, rng)
+            result = await rollout_group(engines[e], env, renderer, task, gid, cfg.rollout, rng)
         except Exception as exc:
             result = exc
         load[e] -= 1
@@ -177,7 +177,7 @@ async def run(trainer: Trainer, engines, sync: WeightSync, env: Env, tasks: Iter
 
     async def eval_at(step):
         start = time.perf_counter() - t_start
-        metrics = await evaluate(engines, env, eval_tasks, cfg.rollout, cfg.eval_samples, eval_slots, rng)
+        metrics = await evaluate(engines, env, renderer, eval_tasks, cfg.rollout, cfg.eval_samples, eval_slots, rng)
         log({"eval_step": step, "eval/start_wall_s": start, **metrics})
 
     t_start = time.perf_counter() - start["wall_s"]

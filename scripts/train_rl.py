@@ -67,9 +67,10 @@ flags.DEFINE_list(
     "16,32,64,128,264 left 36 % of decode row-steps empty at 264 sessions.",
 )
 flags.DEFINE_list("extend_buckets", ["512", "1024", "2048", "4096", "8192"], "Engine extend token buckets.")
-flags.DEFINE_string("env", None, "Environment factory as module:callable, called as factory(tokenizer, **env_args) "
-                    "and returning an omegalax.rl.rollout.Env.", required=True)
+flags.DEFINE_string("env", None, "Environment factory as module:callable, called as factory(**env_args).", required=True)
 flags.DEFINE_string("env_args", "{}", "JSON object of keyword arguments for the environment factory.")
+flags.DEFINE_string("renderer", None, "Chat format as module:callable, called as factory(tokenizer, **renderer_args).", required=True)
+flags.DEFINE_string("renderer_args", "{}", "JSON object of keyword arguments for the renderer factory.")
 flags.DEFINE_integer("seed", 0, "Seed for prompt order and sampling keys.")
 flags.DEFINE_string("eval_path", None, "JSONL evaluated with one sample per row.", required=True)
 flags.DEFINE_integer("eval_every", 10, "Steps between evaluations (also one before step 1).")
@@ -110,13 +111,11 @@ def main(argv):
     tokenizer = AutoTokenizer.from_pretrained(FLAGS.model_path)
     eos = (tokenizer.convert_tokens_to_ids("<|im_end|>"), tokenizer.convert_tokens_to_ids("<|endoftext|>"))
     pad = eos[1]
-    module, _, name = FLAGS.env.partition(":")
-    if not module or not name:
-        raise ValueError(f"--env must be module:callable, got {FLAGS.env!r}.")
-    env = getattr(importlib.import_module(module), name)(tokenizer, **json.loads(FLAGS.env_args))
+    env = _factory("env")(**json.loads(FLAGS.env_args))
+    renderer = _factory("renderer")(tokenizer, **json.loads(FLAGS.renderer_args))
     eval_tasks = [json.loads(line) for line in open(FLAGS.eval_path)]
     rows = [json.loads(line) for line in open(FLAGS.data_path)] + eval_tasks
-    max_context = max(len(env.prompt(r)) for r in rows) + FLAGS.max_response
+    max_context = max(len(renderer.prompt(*env.prompt(r))) for r in rows) + FLAGS.max_response
     if max_context > FLAGS.row_tokens:
         raise ValueError(f"Longest prompt + max_response = {max_context} exceeds row_tokens={FLAGS.row_tokens}.")
 
@@ -224,7 +223,7 @@ def main(argv):
     )
     tasks = loop.jsonl_tasks(FLAGS.data_path, FLAGS.seed)
     try:
-        asyncio.run(loop.run(trainer, engines, sync, env, tasks, eval_tasks, lcfg, log, dump, save,
+        asyncio.run(loop.run(trainer, engines, sync, env, renderer, tasks, eval_tasks, lcfg, log, dump, save,
                              lambda state: checkpoint.save(ckpt, trainer, state), start))
     finally:
         ckpt.wait_until_finished()
@@ -234,6 +233,13 @@ def main(argv):
         for e in engines:
             e.stop()
         env.close()
+
+
+def _factory(flag: str):
+    module, _, name = getattr(FLAGS, flag).partition(":")
+    if not module or not name:
+        raise ValueError(f"--{flag} must be module:callable, got {getattr(FLAGS, flag)!r}.")
+    return getattr(importlib.import_module(module), name)
 
 
 if __name__ == "__main__":

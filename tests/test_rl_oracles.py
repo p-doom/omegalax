@@ -26,25 +26,44 @@ LOGP_MEAN, LOGP_P99, LOGP_P999 = 0.03, 0.30, 0.70
 PROMPT = "Solve: what is the sum of the first 50 odd numbers? Think step by step."
 
 
+class _Renderer:
+    """The tokenizer's chat template (its default thinking switch); tool results as hand-made tool-response turns."""
+
+    def __init__(self, tok):
+        self.tok = tok
+
+    def prompt(self, messages, tools):
+        text = self.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        return self.tok(text, add_special_tokens=False)["input_ids"]
+
+    def tool_calls(self, turn):
+        return []
+
+    def observation(self, results):
+        text = "".join(f"\n<|im_start|>user\n<tool_response>\n{r}</tool_response><|im_end|>\n<|im_start|>assistant\n"
+                       for r in results)
+        return self.tok(text, add_special_tokens=False)["input_ids"]
+
+    def text(self, tokens):
+        return self.tok.decode(tokens, skip_special_tokens=True)
+
+
 class _ToolTurns(StatelessEnv):
     """PROMPT, then two tool-style observations rendered like a tool environment's (from the policy's
     ``<|im_end|>`` to the next assistant turn); reward 0."""
 
-    def __init__(self, tok, rng):
-        self.tok, self.rng = tok, rng
+    def __init__(self, rng):
+        self.rng = rng
 
     def prompt(self, task):
-        text = self.tok.apply_chat_template([{"role": "user", "content": PROMPT}], add_generation_prompt=True, tokenize=False)
-        return self.tok(text, add_special_tokens=False)["input_ids"]
+        return [{"role": "user", "content": PROMPT}], []
 
-    async def step(self, task, turn, turn_index):
+    async def step(self, task, calls, turn_index):
         if turn_index >= 2:
             return None
-        text = (f"\n<|im_start|>user\n<tool_response>\nresult {turn_index}: " + "ok " * int(self.rng.integers(10, 100))
-                + "</tool_response><|im_end|>\n<|im_start|>assistant\n")
-        return self.tok(text, add_special_tokens=False)["input_ids"]
+        return [f"result {turn_index}: " + "ok " * int(self.rng.integers(10, 100))]
 
-    async def reward(self, task, sample):
+    async def reward(self, task, sample, response):
         return 0.0
 
 
@@ -108,8 +127,8 @@ class RLOracleTest(absltest.TestCase):
         """One group of four trajectories sampled as in training (rollout_group: T=1, each turn ends at
         EOS, sampled tokens masked in), continued with two tool-style observations."""
         rng = np.random.default_rng(seed)
-        env = _ToolTurns(self.tok, rng)
-        samples = asyncio.run(rollout_group(self.engine, env, {}, 0, RolloutConfig(4, 1024, 1.0), rng))
+        env = _ToolTurns(rng)
+        samples = asyncio.run(rollout_group(self.engine, env, _Renderer(self.tok), {}, 0, RolloutConfig(4, 1024, 1.0), rng))
         self.assertTrue(all(s.status in ("stop", "length") for s in samples), [s.error for s in samples])
         return samples
 
